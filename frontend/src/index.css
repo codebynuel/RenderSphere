@@ -3088,6 +3088,88 @@ input:focus-visible {
     color: var(--text);
 }
 
+.team-dialog-overlay {
+    z-index: 90;
+    backdrop-filter: blur(5px);
+}
+
+.team-dialog {
+    width: min(500px, 100%);
+    display: grid;
+    gap: 20px;
+    padding: 24px;
+    border-radius: 20px;
+    background:
+        radial-gradient(circle at 92% 0, var(--accent-soft), transparent 36%),
+        var(--panel-solid);
+}
+
+.team-dialog-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+}
+
+.team-dialog-head .eyebrow {
+    margin: 0 0 8px;
+    color: var(--accent);
+}
+
+.team-dialog-head h2 {
+    margin: 0;
+    font-size: clamp(22px, 4vw, 28px);
+}
+
+.team-dialog-head p:last-child {
+    margin: 8px 0 0;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+.team-dialog-head > button {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0;
+}
+
+.team-dialog-form {
+    display: grid;
+    gap: 16px;
+}
+
+.team-dialog-field {
+    display: grid;
+    gap: 8px;
+}
+
+.team-dialog-field > label {
+    color: var(--text);
+}
+
+.team-dialog-field > input {
+    min-height: 48px;
+}
+
+.team-dialog-field > p {
+    margin: 0;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.5;
+}
+
+.team-dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+    margin-top: 4px;
+}
+
+.team-dialog-actions .button {
+    min-height: 44px;
+}
+
 .project-create-dialog-overlay {
     z-index: 90;
     backdrop-filter: blur(5px);
@@ -3190,6 +3272,19 @@ input:focus-visible {
 }
 
 @media (max-width: 480px) {
+    .team-dialog {
+        padding: 18px;
+    }
+
+    .team-dialog-actions {
+        display: grid;
+        grid-template-columns: 1fr;
+    }
+
+    .team-dialog-actions .button {
+        width: 100%;
+    }
+
     .project-create-dialog {
         padding: 18px;
     }

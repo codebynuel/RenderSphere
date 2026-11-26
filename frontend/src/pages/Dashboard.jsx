@@ -18,6 +18,7 @@ import {
     FolderKanban,
     FolderPlus,
     KeyRound,
+    LogIn,
     Menu,
     Plus,
     ReceiptText,
@@ -682,8 +683,17 @@ export default function Dashboard() {
 
     // Listen for team events from TeamSwitcher (create/join/manage modals)
     useEffect(() => {
-        const handleOpenCreate = () => setTeamCreateOpen(true);
-        const handleOpenJoin = () => { setJoinTeamOpen(true); setJoinTeamToken(''); };
+        const handleOpenJoin = () => {
+            setTeamCreateOpen(false);
+            setTeamCreateName('');
+            setJoinTeamOpen(true);
+            setJoinTeamToken('');
+        };
+        const handleOpenCreate = () => {
+            setJoinTeamOpen(false);
+            setJoinTeamToken('');
+            setTeamCreateOpen(true);
+        };
         const handleManageTeam = (e) => {
             const teamId = e.detail?.teamId;
             if (!teamId) return;
@@ -700,6 +710,19 @@ export default function Dashboard() {
             window.removeEventListener('manage-team', handleManageTeam);
         };
     }, [setActiveTeamId, setActiveView]);
+
+    useEffect(() => {
+        if (!teamCreateOpen && !joinTeamOpen) return undefined;
+        const handleKeyDown = (event) => {
+            if (event.key !== 'Escape' || teamCreating || joinTeamLoading) return;
+            setTeamCreateOpen(false);
+            setTeamCreateName('');
+            setJoinTeamOpen(false);
+            setJoinTeamToken('');
+        };
+        document.addEventListener('keydown', handleKeyDown);
+        return () => document.removeEventListener('keydown', handleKeyDown);
+    }, [joinTeamLoading, joinTeamOpen, teamCreateOpen, teamCreating]);
 
     // Reload all data when team context changes (separate workspace feel)
     const prevTeamIdRef = useRef(activeTeamId);
@@ -1656,6 +1679,18 @@ export default function Dashboard() {
         }
     }, [joinTeamToken, loadTeams]);
 
+    const closeTeamCreateDialog = () => {
+        if (teamCreating) return;
+        setTeamCreateOpen(false);
+        setTeamCreateName('');
+    };
+
+    const closeJoinTeamDialog = () => {
+        if (joinTeamLoading) return;
+        setJoinTeamOpen(false);
+        setJoinTeamToken('');
+    };
+
     const resetJobFilters = () => {
         setJobStatusFilter('all');
         setJobSearchQuery('');
@@ -2517,34 +2552,6 @@ export default function Dashboard() {
                     </motion.div>
                 )}
 
-                {teamCreateOpen && (
-                    <div className="confirm-overlay" onClick={() => setTeamCreateOpen(false)}>
-                        <div className="confirm-box" onClick={(e) => e.stopPropagation()}>
-                            <h3>Create a new team</h3>
-                            <p className="muted">You will be the owner. Team members render using credits from your balance.</p>
-                            <div className="inline-form">
-                                <input type="text" value={teamCreateName} onChange={(e) => setTeamCreateName(e.target.value)} placeholder="Team name" autoFocus />
-                                <button className="button primary" type="button" onClick={handleCreateTeam} disabled={teamCreating || !teamCreateName.trim()}>{teamCreating ? 'Creating...' : 'Create'}</button>
-                            </div>
-                            <button className="button" type="button" onClick={() => setTeamCreateOpen(false)} style={{ marginTop: 8 }}>Cancel</button>
-                        </div>
-                    </div>
-                )}
-
-                {joinTeamOpen && (
-                    <div className="confirm-overlay" onClick={() => { setJoinTeamOpen(false); setJoinTeamToken(''); }}>
-                        <div className="confirm-box" onClick={(e) => e.stopPropagation()}>
-                            <h3>Join a team</h3>
-                            <p className="muted">Paste an invite link token to join a team.</p>
-                            <div className="inline-form">
-                                <input type="text" value={joinTeamToken} onChange={(e) => setJoinTeamToken(e.target.value)} placeholder="Paste invite token here" autoFocus style={{ minWidth: 280 }} />
-                                <button className="button primary" type="button" onClick={handleJoinTeam} disabled={joinTeamLoading || !joinTeamToken.trim()}>{joinTeamLoading ? 'Joining...' : 'Join'}</button>
-                            </div>
-                            <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>The token is the part after <code>/join-team/</code> in the invite link.</p>
-                            <button className="button" type="button" onClick={() => { setJoinTeamOpen(false); setJoinTeamToken(''); }} style={{ marginTop: 4 }}>Cancel</button>
-                        </div>
-                    </div>
-                )}
             </motion.div>
         );
     };
@@ -2862,6 +2869,130 @@ export default function Dashboard() {
                 ) : null}
             </div>
         </motion.div>
+        );
+    };
+
+    const renderTeamCreateDialog = () => {
+        if (!teamCreateOpen) return null;
+        return (
+            <div
+                className="confirm-overlay team-dialog-overlay"
+                role="presentation"
+                onClick={(event) => {
+                    if (event.target === event.currentTarget) closeTeamCreateDialog();
+                }}
+            >
+                <motion.section
+                    className="confirm-box team-dialog"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="team-create-title"
+                    aria-describedby="team-create-description"
+                    initial={{ opacity: 0, y: 12, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                >
+                    <div className="team-dialog-head">
+                        <div>
+                            <p className="eyebrow">Team setup</p>
+                            <h2 id="team-create-title">Create a new team</h2>
+                            <p id="team-create-description">You will own this team. Team members' renders use credits from your balance.</p>
+                        </div>
+                        <button className="button compact-button ghost-button" type="button" onClick={closeTeamCreateDialog} disabled={teamCreating} aria-label="Close create team dialog">
+                            <X size={16} />
+                        </button>
+                    </div>
+                    <form
+                        className="team-dialog-form"
+                        onSubmit={(event) => {
+                            event.preventDefault();
+                            handleCreateTeam();
+                        }}
+                    >
+                        <div className="team-dialog-field">
+                            <label htmlFor="team-create-name">Team name</label>
+                            <input
+                                id="team-create-name"
+                                type="text"
+                                maxLength={80}
+                                value={teamCreateName}
+                                onChange={(event) => setTeamCreateName(event.target.value)}
+                                placeholder="e.g. Studio North"
+                                disabled={teamCreating}
+                                autoFocus
+                            />
+                        </div>
+                        <div className="team-dialog-actions">
+                            <button className="button" type="button" onClick={closeTeamCreateDialog} disabled={teamCreating}>Cancel</button>
+                            <button className="button primary" type="submit" disabled={teamCreating || !teamCreateName.trim()}>
+                                {teamCreating ? <RefreshCcw size={16} className="spin" /> : <Users size={16} />}
+                                {teamCreating ? 'Creating team…' : 'Create team'}
+                            </button>
+                        </div>
+                    </form>
+                </motion.section>
+            </div>
+        );
+    };
+
+    const renderJoinTeamDialog = () => {
+        if (!joinTeamOpen) return null;
+        return (
+            <div
+                className="confirm-overlay team-dialog-overlay"
+                role="presentation"
+                onClick={(event) => {
+                    if (event.target === event.currentTarget) closeJoinTeamDialog();
+                }}
+            >
+                <motion.section
+                    className="confirm-box team-dialog"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="team-join-title"
+                    aria-describedby="team-join-description"
+                    initial={{ opacity: 0, y: 12, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                >
+                    <div className="team-dialog-head">
+                        <div>
+                            <p className="eyebrow">Team invitation</p>
+                            <h2 id="team-join-title">Join a team</h2>
+                            <p id="team-join-description">Enter the invite token shared with you by a team owner.</p>
+                        </div>
+                        <button className="button compact-button ghost-button" type="button" onClick={closeJoinTeamDialog} disabled={joinTeamLoading} aria-label="Close join team dialog">
+                            <X size={16} />
+                        </button>
+                    </div>
+                    <form
+                        className="team-dialog-form"
+                        onSubmit={(event) => {
+                            event.preventDefault();
+                            handleJoinTeam();
+                        }}
+                    >
+                        <div className="team-dialog-field">
+                            <label htmlFor="team-join-token">Invite token</label>
+                            <input
+                                id="team-join-token"
+                                type="text"
+                                value={joinTeamToken}
+                                onChange={(event) => setJoinTeamToken(event.target.value)}
+                                placeholder="Paste invite token"
+                                disabled={joinTeamLoading}
+                                autoFocus
+                            />
+                            <p>Use the token from the end of the invite link.</p>
+                        </div>
+                        <div className="team-dialog-actions">
+                            <button className="button" type="button" onClick={closeJoinTeamDialog} disabled={joinTeamLoading}>Cancel</button>
+                            <button className="button primary" type="submit" disabled={joinTeamLoading || !joinTeamToken.trim()}>
+                                {joinTeamLoading ? <RefreshCcw size={16} className="spin" /> : <LogIn size={16} />}
+                                {joinTeamLoading ? 'Joining team…' : 'Join team'}
+                            </button>
+                        </div>
+                    </form>
+                </motion.section>
+            </div>
         );
     };
 
@@ -3703,6 +3834,8 @@ export default function Dashboard() {
                     </motion.div>
                 </AnimatePresence>
             </section>
+            {renderTeamCreateDialog()}
+            {renderJoinTeamDialog()}
             {renderCreateKeyDialog()}
             {renderDeleteKeyDialog()}
             {renderProjectCreateDialog()}

@@ -1,5 +1,5 @@
 import path from 'path';
-import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 let s3Client;
@@ -46,14 +46,31 @@ export function attachmentFileName(key) {
   return path.basename(key || 'render-output').replace(/[^a-zA-Z0-9._-]/g, '_') || 'render-output';
 }
 
-export async function createUploadUrl(key) {
+export async function createUploadUrl(key, contentHash = null) {
   const command = new PutObjectCommand({
     Bucket: process.env.R2_BUCKET_NAME,
     Key: key,
     ContentType: 'application/octet-stream',
+    ...(contentHash ? { Metadata: { 'content-sha256': contentHash } } : {}),
   });
 
-  return getSignedUrl(getS3Client(), command, { expiresIn: 3600 });
+  return getSignedUrl(getS3Client(), command, {
+    expiresIn: 3600,
+    ...(contentHash ? { unhoistableHeaders: new Set(['x-amz-meta-content-sha256']) } : {}),
+  });
+}
+
+export async function getObjectMetadata(key) {
+  const command = new HeadObjectCommand({ Bucket: process.env.R2_BUCKET_NAME, Key: key });
+  try {
+    const result = await getS3Client().send(command);
+    return { contentLength: result.ContentLength, metadata: result.Metadata || {} };
+  } catch (error) {
+    if (error.name === 'NotFound' || error.name === 'NoSuchKey' || error.$metadata?.httpStatusCode === 404) {
+      return null;
+    }
+    throw error;
+  }
 }
 
 export async function getRenderedObject(resultKey) {

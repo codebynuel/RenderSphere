@@ -10,6 +10,7 @@ bl_info = {
 import bpy
 import os
 import json
+import hashlib
 import ssl
 import urllib.request
 import urllib.error
@@ -404,7 +405,7 @@ def remove_temp_payload(temp_path):
         log_verbose('Could not remove temporary payload', error=exc)
 
 
-def http_put_file(upload_url, temp_path, file_size):
+def http_put_file(upload_url, temp_path, file_size, content_hash=None):
     parsed_url = urlparse(upload_url)
     if parsed_url.scheme == 'http':
         connection = http.client.HTTPConnection(parsed_url.netloc)
@@ -421,7 +422,11 @@ def http_put_file(upload_url, temp_path, file_size):
                 'PUT',
                 request_path,
                 body=file_data,
-                headers={'Content-Type': 'application/octet-stream', 'Content-Length': str(file_size)},
+                headers={
+                    'Content-Type': 'application/octet-stream',
+                    'Content-Length': str(file_size),
+                    **({'x-amz-meta-content-sha256': content_hash} if content_hash else {}),
+                },
             )
             return connection.getresponse()
     finally:
@@ -979,34 +984,151 @@ def _make_auth_headers(api_key, content_type=None):
     return headers
 
 
-def _run_upload_bg(server_url, api_key, temp_path, file_size, trigger_payload):
+def get_upload_cache_path():
+    try:
+        config_dir = bpy.utils.user_resource('CONFIG')
+    except (OSError, RuntimeError) as exc:
+        log_verbose('Could not locate the add-on upload cache; this render will upload normally', error=exc)
+        return None
+
+    return os.path.join(config_dir, 'rendersphere-upload-cache.json') if config_dir else None
+
+
+def sha256_file(file_path):
+    digest = hashlib.sha256()
+    with open(file_path, 'rb') as file_data:
+        for chunk in iter(lambda: file_data.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def load_upload_cache(cache_path):
+    if not cache_path:
+        return []
+
+    try:
+        with open(cache_path, 'r', encoding='utf-8') as cache_file:
+            cache = json.load(cache_file)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        log_verbose('Could not read the upload cache; this render will upload normally', error=exc)
+        return []
+
+    if not isinstance(cache, dict) or cache.get('version') != 1 or not isinstance(cache.get('entries'), list):
+        log_verbose('Upload cache has an unsupported format; this render will upload normally')
+        return []
+    return [entry for entry in cache['entries'] if isinstance(entry, dict)]
+
+
+def find_cached_upload(cache_path, server_url, credential_fingerprint, content_hash, file_size):
+    for entry in load_upload_cache(cache_path):
+        if (
+            entry.get('serverUrl') == server_url.rstrip('/')
+            and entry.get('credentialFingerprint') == credential_fingerprint
+            and entry.get('contentHash') == content_hash
+            and entry.get('fileSizeBytes') == file_size
+            and isinstance(entry.get('fileKey'), str)
+        ):
+            return entry['fileKey']
+    return None
+
+
+def save_cached_upload(cache_path, server_url, credential_fingerprint, content_hash, file_size, file_key):
+    if not cache_path:
+        return
+
+    entries = [
+        entry for entry in load_upload_cache(cache_path)
+        if not (
+            entry.get('serverUrl') == server_url.rstrip('/')
+            and entry.get('credentialFingerprint') == credential_fingerprint
+            and entry.get('contentHash') == content_hash
+        )
+    ]
+    entries.insert(0, {
+        'serverUrl': server_url.rstrip('/'),
+        'credentialFingerprint': credential_fingerprint,
+        'contentHash': content_hash,
+        'fileSizeBytes': file_size,
+        'fileKey': file_key,
+    })
+
+    temporary_path = f'{cache_path}.tmp'
+    try:
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        with open(temporary_path, 'w', encoding='utf-8') as cache_file:
+            json.dump({'version': 1, 'entries': entries[:20]}, cache_file)
+        os.replace(temporary_path, cache_path)
+    except OSError as exc:
+        log_verbose('Could not save the upload cache; this render can still continue', error=exc)
+        try:
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
+        except OSError as cleanup_error:
+            log_verbose('Could not remove the temporary upload cache file', error=cleanup_error)
+
+
+def _run_upload_bg(server_url, api_key, temp_path, file_size, trigger_payload, cache_path):
     """Run upload + trigger in a background thread so Blender stays responsive."""
     global _bg_upload
     auth = lambda ct=None: _make_auth_headers(api_key, ct)
-    stage = 'Requesting upload link'
+    stage = 'Checking the packed scene'
     try:
-        _bg_upload['status'] = 'Requesting upload link...'
+        _bg_upload['status'] = 'Checking the packed file for an unchanged upload...'
+        content_hash = sha256_file(temp_path)
+        credential_fingerprint = hashlib.sha256(api_key.encode('utf-8')).hexdigest()
+        cached_file_key = find_cached_upload(
+            cache_path,
+            server_url,
+            credential_fingerprint,
+            content_hash,
+            file_size,
+        )
+
+        stage = 'Requesting upload link'
+        _bg_upload['status'] = 'Checking for a previously uploaded scene...'
         api_endpoint = f"{server_url}/api/get-upload-url"
-        upload_payload = json.dumps({
+        request_payload = {
             'fileName': 'rendersphere_payload.blend',
             'fileSizeBytes': file_size,
-        }).encode('utf-8')
+            'contentHash': content_hash,
+        }
+        if cached_file_key:
+            request_payload['reuseFileKey'] = cached_file_key
+        upload_payload = json.dumps(request_payload).encode('utf-8')
 
         req = urllib.request.Request(api_endpoint, data=upload_payload, headers=auth('application/json'))
         with urllib.request.urlopen(req) as response:
             res_data = json.loads(response.read().decode())
             _bg_upload['upload_url'] = res_data.get('uploadUrl')
             _bg_upload['file_key'] = res_data.get('key')
-        if not _bg_upload['upload_url'] or not _bg_upload['file_key']:
-            raise RuntimeError('Upload URL response was missing uploadUrl or key.')
+            upload_reused = res_data.get('reused') is True
+        if not _bg_upload['file_key']:
+            raise RuntimeError('Upload response was missing a file key.')
 
-        stage = 'Uploading scene to Cloudflare R2'
-        _bg_upload['status'] = 'Uploading to cloud storage...'
-        upload_res = http_put_file(_bg_upload['upload_url'], temp_path, file_size)
-        upload_status = upload_res.status
-        upload_res.read()
-        if upload_status not in (200, 201):
-            raise RuntimeError(f"Upload failed with status {upload_status}.")
+        if upload_reused:
+            _bg_upload['status'] = 'Reusing the unchanged scene already in cloud storage...'
+            _bg_upload['progress_pct'] = 100
+        else:
+            if not _bg_upload['upload_url']:
+                raise RuntimeError('Upload URL response was missing uploadUrl.')
+            stage = 'Uploading scene to Cloudflare R2'
+            _bg_upload['status'] = 'Uploading to cloud storage...'
+            upload_res = http_put_file(_bg_upload['upload_url'], temp_path, file_size, content_hash)
+            upload_status = upload_res.status
+            upload_res.read()
+            if upload_status not in (200, 201):
+                raise RuntimeError(f"Upload failed with status {upload_status}.")
+
+        save_cached_upload(
+            cache_path,
+            server_url,
+            credential_fingerprint,
+            content_hash,
+            file_size,
+            _bg_upload['file_key'],
+        )
 
         stage = 'Submitting render request'
         _bg_upload['status'] = 'Triggering render...'
@@ -1118,7 +1240,8 @@ class RENDER_OT_cloud_upload(bpy.types.Operator):
         layout.label(text=f"Estimated cost: ${est_cost:.4f} (~{est_secs} GPU sec)", icon='INFO')
         layout.separator()
         layout.prop(self, 'spend_alert', text='Spend alert ($)')
-        layout.label(text='This will package, upload, and use render credits once started.')
+        layout.label(text='Unchanged packed files can reuse a previous upload.')
+        layout.label(text='Render credits are used once the job starts.')
 
     def execute(self, context):
         scene = context.scene
@@ -1247,14 +1370,18 @@ class RENDER_OT_cloud_upload(bpy.types.Operator):
             _bg_upload['success'] = False
             _bg_upload['phase'] = 'uploading'
             _bg_upload['progress_pct'] = 0
-            _bg_upload['status'] = 'Starting upload...'
+            _bg_upload['status'] = 'Checking the packed file for an unchanged upload...'
             _bg_upload['temp_path'] = temp_path
             _bg_upload['file_size'] = file_size
+            _bg_upload['file_key'] = None
+            _bg_upload['upload_url'] = None
+            _bg_upload['job_id'] = None
+            _bg_upload['error'] = ''
 
             import threading
             thread = threading.Thread(
                 target=_run_upload_bg,
-                args=(server_url, get_api_key(context), temp_path, file_size, trigger_payload),
+                args=(server_url, get_api_key(context), temp_path, file_size, trigger_payload, get_upload_cache_path()),
                 daemon=True
             )
             thread.start()

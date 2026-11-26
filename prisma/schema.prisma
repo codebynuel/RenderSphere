@@ -1,6 +1,5 @@
 generator client {
   provider = "prisma-client-js"
-  output   = "../node_modules/@prisma/client/.prisma/client"
 }
 
 datasource db {
@@ -105,6 +104,8 @@ model Session {
 
 model Upload {
   key           String   @id
+  objectKey     String?
+  contentHash   String?
   userId        String
   fileName      String
   fileSizeBytes BigInt

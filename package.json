@@ -33,6 +33,7 @@
     "checksums:extension:verify": "node scripts/checksum-extension.mjs --verify",
     "package:extension:verify": "npm run package:extension && npm run checksums:extension && npm run checksums:extension:verify",
     "test": "node scripts/smoke-test.mjs",
+    "test:upload-reuse": "node scripts/upload-reuse-smoke.mjs",
     "start:prod": "node server.js"
   },
   "keywords": [],

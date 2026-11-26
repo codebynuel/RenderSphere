@@ -7,7 +7,7 @@ import { publicUser } from '../services/authService.js';
 import { reserveRenderCredits } from '../services/creditService.js';
 import { buildRenderInput, estimateRenderCostUsd, normalizeMoneyInput, normalizeRenderSettings, releaseJobReservation, resolveRenderBudget, sanitizeRenderError, serializeJob, validateRenderChoices } from '../services/jobService.js';
 import { cancelModalJob, startModalRender } from '../services/modalService.js';
-import { createUploadUrl, isSafeFileName, isSafeObjectKey } from '../services/storageService.js';
+import { createUploadUrl, getObjectMetadata, isSafeFileName, isSafeObjectKey } from '../services/storageService.js';
 import { userCanSubmitToProject } from '../services/projectService.js';
 
 function normalizeIdempotencyKey(req) {
@@ -38,15 +38,28 @@ function dispatchFailureMetadata(error, patch = {}) {
   });
 }
 
-export function createRenderController({ emitJobUpdate = null } = {}) {
+export function createRenderController({
+  emitJobUpdate = null,
+  uploadUrlCreator = createUploadUrl,
+  objectMetadataReader = getObjectMetadata,
+} = {}) {
   return {
     async getUploadUrl(req, res) {
       const { fileName } = req.body;
       const fileSizeBytes = Number(req.body.fileSizeBytes);
+      const rawContentHash = req.body.contentHash;
+      const contentHash = typeof rawContentHash === 'string' ? rawContentHash.toLowerCase() : null;
+      const reuseFileKey = req.body.reuseFileKey;
 
       if (!isSafeFileName(fileName)) return res.status(400).json({ error: 'Invalid fileName' });
       if (!Number.isInteger(fileSizeBytes) || fileSizeBytes <= 0) return res.status(400).json({ error: 'A valid fileSizeBytes value is required' });
       if (fileSizeBytes > config.maxUploadBytes) return res.status(413).json({ error: 'Packed .blend file exceeds upload limit' });
+      if (rawContentHash != null && (typeof rawContentHash !== 'string' || !/^[a-f0-9]{64}$/i.test(rawContentHash))) {
+        return res.status(400).json({ error: 'A valid SHA-256 contentHash is required' });
+      }
+      if (reuseFileKey != null && !isSafeObjectKey(reuseFileKey)) {
+        return res.status(400).json({ error: 'Invalid reuseFileKey' });
+      }
 
       // Enforce access key budget cap before upload
       if (req.accessKey?.budgetCapUsd && req.accessKey.budgetSpentUsd >= req.accessKey.budgetCapUsd) {
@@ -64,13 +77,48 @@ export function createRenderController({ emitJobUpdate = null } = {}) {
         });
       }
 
-      const key = `renders/${req.user.id}/${Date.now()}-${fileName}`;
-
       try {
-        const uploadUrl = await createUploadUrl(key);
+        if (reuseFileKey && contentHash) {
+          const previousUpload = await prisma.upload.findFirst({
+            where: { key: reuseFileKey, userId: req.user.id },
+          });
+          if (
+            previousUpload
+            && previousUpload.contentHash === contentHash
+            && Number(previousUpload.fileSizeBytes) === fileSizeBytes
+          ) {
+            const objectKey = previousUpload.objectKey || previousUpload.key;
+            if (isSafeObjectKey(objectKey)) {
+              const metadata = await objectMetadataReader(objectKey);
+              if (
+                Number(metadata?.contentLength) === fileSizeBytes
+                && metadata?.metadata?.['content-sha256'] === contentHash
+              ) {
+                const key = `renders/${req.user.id}/reuse/${randomUUID()}`;
+                await prisma.upload.create({
+                  data: {
+                    key,
+                    objectKey,
+                    contentHash,
+                    userId: req.user.id,
+                    fileName,
+                    fileSizeBytes: BigInt(fileSizeBytes),
+                    used: false,
+                  },
+                });
+                return res.json({ key, reused: true });
+              }
+            }
+          }
+        }
+
+        const key = `renders/${req.user.id}/${Date.now()}-${fileName}`;
+        const uploadUrl = await uploadUrlCreator(key, contentHash);
         await prisma.upload.create({
           data: {
             key,
+            objectKey: key,
+            contentHash,
             userId: req.user.id,
             fileName,
             fileSizeBytes: BigInt(fileSizeBytes),
@@ -78,10 +126,10 @@ export function createRenderController({ emitJobUpdate = null } = {}) {
           },
         });
 
-        return res.json({ uploadUrl, key });
+        return res.json({ uploadUrl, key, reused: false });
       } catch (error) {
-        logger.error('Failed to generate R2 upload URL', withRequest(req, { context: 'storage', error }));
-        return res.status(500).json({ error: 'Failed to generate R2 pre-signed URL' });
+        logger.error('Failed to prepare R2 upload', withRequest(req, { context: 'storage', error }));
+        return res.status(500).json({ error: 'Failed to prepare R2 upload' });
       }
     },
 
@@ -136,6 +184,8 @@ export function createRenderController({ emitJobUpdate = null } = {}) {
 
       if (!upload) return res.status(403).json({ error: 'This upload does not belong to the authenticated account' });
       if (upload.used) return res.status(409).json({ error: 'This upload has already been used' });
+      const renderFileKey = upload.objectKey || upload.key;
+      if (!isSafeObjectKey(renderFileKey)) return res.status(403).json({ error: 'This upload has an invalid storage object key' });
       if (activeJobs >= config.maxConcurrentJobsPerUser) return res.status(429).json({ error: 'Active job limit reached' });
 
       // Enforce project-level access (project owner or COLLABORATOR+)
@@ -187,7 +237,7 @@ export function createRenderController({ emitJobUpdate = null } = {}) {
       const project = projectId ? await prisma.project.findUnique({ where: { id: projectId } }) : null;
 
       const spendAlertUsd = normalizeMoneyInput(req.body.spendAlertUsd);
-      const renderInput = buildRenderInput({ fileKey, engine, outputFormat, denoiser, normalizedSettings });
+      const renderInput = buildRenderInput({ fileKey: renderFileKey, engine, outputFormat, denoiser, normalizedSettings });
       const costEstimate = estimateRenderCostUsd({ engine, outputFormat, denoiser, normalizedSettings });
       const budget = resolveRenderBudget({ estimatedCostUsd: costEstimate.estimatedCostUsd });
       const localJobId = internalDispatchReference();
@@ -222,7 +272,7 @@ export function createRenderController({ emitJobUpdate = null } = {}) {
               jobId: localJobId,
               userId: req.user.id,
               projectId: project?.id || null,
-              fileKey,
+              fileKey: renderFileKey,
               status: 'DISPATCHING',
               dispatchStatus: 'PENDING',
               idempotencyKey: scopedIdempotencyKey,
@@ -259,7 +309,7 @@ export function createRenderController({ emitJobUpdate = null } = {}) {
             spendAlertUsd: spendAlertUsd || null,
             metadata: {
               requestId: req.id || req.requestId || null,
-              fileKey,
+              fileKey: renderFileKey,
               projectId: project?.id || null,
               requestedBudgetUsd: budget.requestedBudgetUsd,
               estimatedSeconds: costEstimate.estimatedSeconds,
@@ -390,7 +440,7 @@ export function createRenderController({ emitJobUpdate = null } = {}) {
                 job: updatedJob,
                 reason: 'dispatch_failed',
                 status: 'DISPATCH_FAILED',
-                extraMetadata: { requestId: req.id || req.requestId || null, fileKey, providerStatus: error.status || null, providerRetryable: Boolean(error.retryable) },
+                extraMetadata: { requestId: req.id || req.requestId || null, fileKey: renderFileKey, providerStatus: error.status || null, providerRetryable: Boolean(error.retryable) },
               });
 
               return tx.job.findUnique({ where: { jobId: currentJob.jobId }, include: { project: true } });

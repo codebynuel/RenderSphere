@@ -1985,8 +1985,9 @@ input:focus {
 .data-table-wrap {
     width: 100%;
     overflow-x: auto;
+    overscroll-behavior-x: contain;
     border: 1px solid var(--line-soft);
-    border-radius: 16px;
+    border-radius: 14px;
     background: var(--panel-card-strong);
 }
 
@@ -2011,7 +2012,7 @@ input:focus {
 
 .data-table th,
 .data-table td {
-    padding: 13px 14px;
+    padding: 9px 11px;
     border-bottom: 1px solid var(--line-soft);
     vertical-align: middle;
     text-align: left;
@@ -2020,7 +2021,7 @@ input:focus {
 .data-table th {
     color: var(--subtle);
     background: color-mix(in srgb, var(--panel-section) 82%, transparent);
-    font-size: 11px;
+    font-size: 10px;
     font-weight: 900;
     letter-spacing: 0.08em;
     text-transform: uppercase;
@@ -2053,10 +2054,10 @@ input:focus {
 .table-meta {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px 12px;
-    margin-top: 6px;
+    gap: 4px 8px;
+    margin-top: 4px;
     color: var(--subtle);
-    font-size: 11px;
+    font-size: 10px;
     font-weight: 750;
 }
 
@@ -2094,6 +2095,11 @@ input:focus {
     overflow: visible;
 }
 
+.project-table-wrap .data-table,
+.file-library .data-table {
+    table-layout: fixed;
+}
+
 .queue-table {
     min-width: 0;
     max-width: 100%;
@@ -2108,6 +2114,46 @@ input:focus {
 .queue-job-table-compact {
     min-width: 700px;
     table-layout: fixed;
+}
+
+.queue-job-table-active.queue-job-table-compact th:nth-child(1),
+.queue-job-table-active.queue-job-table-compact td:nth-child(1) {
+    width: 32%;
+}
+
+.queue-job-table-active.queue-job-table-compact th:nth-child(2),
+.queue-job-table-active.queue-job-table-compact td:nth-child(2) {
+    width: 28%;
+}
+
+.queue-job-table-active.queue-job-table-compact th:nth-child(3),
+.queue-job-table-active.queue-job-table-compact td:nth-child(3) {
+    width: 15%;
+}
+
+.queue-job-table-active.queue-job-table-compact th:nth-child(4),
+.queue-job-table-active.queue-job-table-compact td:nth-child(4) {
+    width: 14%;
+}
+
+.queue-job-table-active.queue-job-table-compact th:nth-child(5),
+.queue-job-table-active.queue-job-table-compact td:nth-child(5) {
+    width: 11%;
+}
+
+.queue-job-table-active tbody tr {
+    background-color: var(--panel-card-strong);
+    background-image: linear-gradient(
+        90deg,
+        color-mix(in srgb, var(--accent) 18%, var(--panel-card-strong)) 0,
+        color-mix(in srgb, var(--accent) 18%, var(--panel-card-strong)) var(--row-progress),
+        transparent var(--row-progress),
+        transparent 100%
+    );
+}
+
+.queue-job-table-active tbody tr:hover > td {
+    background-color: transparent;
 }
 
 .queue-job-table-compact th:nth-child(1),
@@ -2146,6 +2192,50 @@ input:focus {
     flex-wrap: nowrap;
 }
 
+.active-job-status {
+    display: grid;
+    min-width: 0;
+    gap: 6px;
+}
+
+.progress-cell {
+    display: grid;
+    min-width: 0;
+    gap: 3px;
+}
+
+.progress-frame {
+    overflow: hidden;
+    color: var(--subtle);
+    font-size: 10px;
+    font-weight: 750;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.table-details-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 0;
+    padding: 0;
+    color: var(--accent);
+    background: transparent;
+    font: inherit;
+    font-weight: 800;
+    cursor: pointer;
+}
+
+.table-details-link:hover {
+    color: var(--text);
+}
+
+.table-details-link:focus-visible {
+    border-radius: 3px;
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+}
+
 .project-actions-menu {
     position: relative;
     display: flex;
@@ -2170,12 +2260,15 @@ input:focus {
 }
 
 .project-actions-dropdown {
-    position: absolute;
-    top: calc(100% + 6px);
-    right: 0;
-    z-index: 12;
+    position: fixed;
+    top: 0;
+    right: auto;
+    z-index: 130;
     width: max-content;
-    min-width: 168px;
+    min-width: min(168px, calc(100vw - 16px));
+    max-width: calc(100vw - 16px);
+    max-height: calc(100vh - 16px);
+    overflow-y: auto;
     display: grid;
     gap: 4px;
     border: 1px solid var(--line);
@@ -2183,16 +2276,6 @@ input:focus {
     padding: 6px;
     background: var(--panel-solid);
     box-shadow: 0 18px 44px rgba(0, 0, 0, 0.36), inset 0 1px 0 var(--frame-ring);
-}
-
-.project-actions-dropdown.placement-up {
-    top: auto;
-    bottom: calc(100% + 6px);
-}
-
-.project-actions-dropdown.placement-down {
-    top: calc(100% + 6px);
-    bottom: auto;
 }
 
 .project-menu-item {
@@ -4192,15 +4275,9 @@ input:focus-visible {
     }
 
     .project-actions-dropdown {
-        left: 0;
         right: auto;
-        width: 100%;
-        min-width: 0;
-    }
-
-    .project-actions-dropdown.placement-up {
-        top: auto;
-        bottom: calc(100% + 6px);
+        max-width: calc(100vw - 24px);
+        max-height: calc(100vh - 24px);
     }
     .product-tour-card {
         inset: auto 12px 12px !important;

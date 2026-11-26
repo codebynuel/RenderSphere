@@ -1,8 +1,9 @@
-import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import { toast } from 'react-hot-toast';
 import { io } from 'socket.io-client';
+import { createPortal } from 'react-dom';
 import {
     Activity,
     BarChart3,
@@ -53,11 +54,6 @@ const TABLE_PAGE_SIZE = 10;
 const SERVER_PAGE_SIZE = 50;
 const ArchiveExplorer = lazy(() => import('../components/ArchiveExplorer'));
 const ACTION_MENU_GAP = 8;
-const ACTION_MENU_DEFAULT_HEIGHT = 160;
-const PROJECT_ACTION_MENU_HEIGHT = {
-    editing: 104,
-    default: 184,
-};
 const DASHBOARD_TOUR_STEPS = [
     {
         id: 'navigation',
@@ -252,17 +248,35 @@ function MetricCard({ icon: Icon, label, value, detail, tone = 'default' }) {
 
 function ProgressBar({ job }) {
     const percent = progressPercent(job);
+    const settings = job.settings || {};
+    const isAnimation = Boolean(settings.isAnimation || settings.is_animation);
+    const frameCount = Number(job.frameCount || settings.frameCount || 0);
+    const currentFrame = Number(job.progress?.currentFrame);
+    const frameLabel = isAnimation && Number.isFinite(currentFrame) && frameCount > 0
+        ? `Frame ${currentFrame} / ${frameCount}`
+        : null;
     return (
-        <div className="progress-wrap" aria-label={`Render progress ${percent}%`}>
-            <div className="progress-track">
-                <motion.div
-                    className={`progress-fill ${statusClass(job.status)}`}
-                    initial={false}
-                    animate={{ width: `${percent}%` }}
-                    transition={{ duration: 0.35 }}
-                />
+        <div className="progress-cell">
+            <div className="progress-wrap">
+                <div
+                    className="progress-track"
+                    role="progressbar"
+                    aria-valuenow={percent}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuetext={frameLabel ? `${percent}%, ${frameLabel}` : `${percent}%`}
+                    aria-label="Render progress"
+                >
+                    <motion.div
+                        className={`progress-fill ${statusClass(job.status)}`}
+                        initial={false}
+                        animate={{ width: `${percent}%` }}
+                        transition={{ duration: 0.35 }}
+                    />
+                </div>
+                <span>{percent}%</span>
             </div>
-            <span>{percent}%</span>
+            {frameLabel && <small className="progress-frame">{frameLabel}</small>}
         </div>
     );
 }
@@ -363,7 +377,7 @@ export default function Dashboard() {
     const [editingProjectId, setEditingProjectId] = useState(null);
     const [editingProjectName, setEditingProjectName] = useState('');
     const [openActionMenuId, setOpenActionMenuId] = useState(null);
-    const [actionMenuPlacement, setActionMenuPlacement] = useState('down');
+    const [actionMenuPosition, setActionMenuPosition] = useState(null);
     const [creatingKey, setCreatingKey] = useState(false);
     const [creatingProject, setCreatingProject] = useState(false);
     const [updatingProjectId, setUpdatingProjectId] = useState(null);
@@ -425,8 +439,8 @@ export default function Dashboard() {
     const [tourStepIndex, setTourStepIndex] = useState(0);
     const dashboardMainRef = useRef(null);
     const actionMenuRef = useRef(null);
+    const actionMenuPopupRef = useRef(null);
     const actionMenuButtonRefs = useRef(new Map());
-    const actionMenuHeightsRef = useRef(new Map());
     const tourDialogRef = useRef(null);
     const initialLoadUserIdRef = useRef(null);
     const jobFilterLoadRef = useRef({ userId: null, status: jobStatusFilter, search: jobSearchQuery });
@@ -458,24 +472,34 @@ export default function Dashboard() {
         projectCreateWasOpenRef.current = projectCreateOpen;
     }, [projectCreateOpen]);
 
-    const getActionMenuPlacement = useCallback((menuId, buttonElement) => {
-        if (!buttonElement || typeof window === 'undefined') return 'down';
-        const buttonRect = buttonElement.getBoundingClientRect();
-        const viewportBottom = window.innerHeight || document.documentElement.clientHeight || 0;
-        const containerRect = dashboardMainRef.current?.getBoundingClientRect();
-        const lowerBoundary = Math.min(viewportBottom, containerRect?.bottom ?? viewportBottom);
-        const upperBoundary = Math.max(0, containerRect?.top ?? 0);
-        const estimatedMenuHeight = actionMenuHeightsRef.current.get(menuId) || ACTION_MENU_DEFAULT_HEIGHT;
-        const availableBelow = lowerBoundary - buttonRect.bottom - ACTION_MENU_GAP;
-        const availableAbove = buttonRect.top - upperBoundary - ACTION_MENU_GAP;
-        return availableBelow < estimatedMenuHeight && availableAbove > availableBelow ? 'up' : 'down';
-    }, []);
-
-    const updateActionMenuPlacement = useCallback((menuId = openActionMenuId) => {
-        if (!menuId) return;
+    const updateActionMenuPosition = useCallback((menuId = openActionMenuId) => {
+        if (!menuId || typeof window === 'undefined') return;
         const buttonElement = actionMenuButtonRefs.current.get(menuId);
-        setActionMenuPlacement(getActionMenuPlacement(menuId, buttonElement));
-    }, [getActionMenuPlacement, openActionMenuId]);
+        const popupElement = actionMenuPopupRef.current;
+        if (!buttonElement || !popupElement) return;
+
+        const buttonRect = buttonElement.getBoundingClientRect();
+        const popupRect = popupElement.getBoundingClientRect();
+        const viewportMargin = ACTION_MENU_GAP;
+        const viewportWidth = window.innerWidth;
+        const viewportHeight = window.innerHeight;
+        const maxLeft = Math.max(viewportMargin, viewportWidth - popupRect.width - viewportMargin);
+        const left = Math.min(Math.max(viewportMargin, buttonRect.right - popupRect.width), maxLeft);
+        const roomBelow = viewportHeight - buttonRect.bottom - viewportMargin;
+        const roomAbove = buttonRect.top - viewportMargin;
+        const showAbove = popupRect.height > roomBelow && roomAbove > roomBelow;
+        const preferredTop = showAbove
+            ? buttonRect.top - popupRect.height - ACTION_MENU_GAP
+            : buttonRect.bottom + ACTION_MENU_GAP;
+        const maxTop = Math.max(viewportMargin, viewportHeight - popupRect.height - viewportMargin);
+        const top = Math.min(Math.max(viewportMargin, preferredTop), maxTop);
+
+        setActionMenuPosition((current) => (
+            current?.left === left && current?.top === top
+                ? current
+                : { left, top }
+        ));
+    }, [openActionMenuId]);
 
     useEffect(() => {
         if (!authLoading && !user) navigate('/auth');
@@ -807,6 +831,21 @@ export default function Dashboard() {
     const activeJobs = useMemo(() => visibleJobs.filter((job) => ACTIVE_STATUSES.has(job.status)), [visibleJobs]);
     const historyJobs = useMemo(() => visibleJobs.filter((job) => TERMINAL_STATUSES.has(job.status) || !ACTIVE_STATUSES.has(job.status)), [visibleJobs]);
 
+    useEffect(() => {
+        const iconLink = document.querySelector('link[rel~="icon"]');
+        const defaultIconHref = '/favicon.svg';
+        const activeJobCount = stats.activeJobs;
+        if (iconLink) iconLink.href = activeJobCount > 0 ? '/favicon-active.svg' : defaultIconHref;
+        document.title = activeJobCount > 0
+            ? `Rendering (${activeJobCount}) · RenderSphere`
+            : 'RenderSphere';
+
+        return () => {
+            if (iconLink) iconLink.href = defaultIconHref;
+            document.title = 'RenderSphere';
+        };
+    }, [stats.activeJobs]);
+
     const visibleFiles = useMemo(() => {
         let filtered = files.filter((file) => matchesSearch(file, fileSearchQuery));
         if (activeTeamId) {
@@ -968,35 +1007,42 @@ export default function Dashboard() {
     useEffect(() => {
         if (!openActionMenuId) return undefined;
 
-        updateActionMenuPlacement(openActionMenuId);
-        const dashboardMain = dashboardMainRef.current;
-
         const handlePointerDown = (event) => {
-            if (actionMenuRef.current?.contains(event.target)) return;
+            if (
+                actionMenuRef.current?.contains(event.target)
+                || actionMenuPopupRef.current?.contains(event.target)
+            ) return;
             setOpenActionMenuId(null);
+            setActionMenuPosition(null);
         };
 
         const handleKeyDown = (event) => {
-            if (event.key === 'Escape') setOpenActionMenuId(null);
-        };
-
-        const handleViewportChange = () => {
-            updateActionMenuPlacement(openActionMenuId);
+            if (event.key === 'Escape') {
+                setOpenActionMenuId(null);
+                setActionMenuPosition(null);
+            }
         };
 
         document.addEventListener('pointerdown', handlePointerDown);
         document.addEventListener('keydown', handleKeyDown);
-        window.addEventListener('resize', handleViewportChange);
-        window.addEventListener('scroll', handleViewportChange, true);
-        dashboardMain?.addEventListener('scroll', handleViewportChange, { passive: true });
         return () => {
             document.removeEventListener('pointerdown', handlePointerDown);
             document.removeEventListener('keydown', handleKeyDown);
+        };
+    }, [openActionMenuId]);
+
+    useLayoutEffect(() => {
+        if (!openActionMenuId) return undefined;
+
+        const handleViewportChange = () => updateActionMenuPosition(openActionMenuId);
+        handleViewportChange();
+        window.addEventListener('resize', handleViewportChange);
+        window.addEventListener('scroll', handleViewportChange, true);
+        return () => {
             window.removeEventListener('resize', handleViewportChange);
             window.removeEventListener('scroll', handleViewportChange, true);
-            dashboardMain?.removeEventListener('scroll', handleViewportChange);
         };
-    }, [openActionMenuId, updateActionMenuPlacement]);
+    }, [openActionMenuId, updateActionMenuPosition]);
 
     const openCreateKeyDialog = () => {
         setNewKeyName('');
@@ -1236,15 +1282,16 @@ export default function Dashboard() {
 
     const closeActionMenu = () => {
         setOpenActionMenuId(null);
+        setActionMenuPosition(null);
     };
 
-    const toggleActionMenu = (menuId, buttonElement, estimatedHeight = ACTION_MENU_DEFAULT_HEIGHT) => {
+    const toggleActionMenu = (menuId) => {
         if (openActionMenuId === menuId) {
             setOpenActionMenuId(null);
+            setActionMenuPosition(null);
             return;
         }
-        actionMenuHeightsRef.current.set(menuId, estimatedHeight);
-        setActionMenuPlacement(getActionMenuPlacement(menuId, buttonElement));
+        setActionMenuPosition(null);
         setOpenActionMenuId(menuId);
     };
 
@@ -1762,7 +1809,7 @@ export default function Dashboard() {
         );
     };
 
-    const ActionMenu = ({ menuId, label, items, estimatedHeight = ACTION_MENU_DEFAULT_HEIGHT }) => {
+    const ActionMenu = ({ menuId, label, items }) => {
         const menuOpen = openActionMenuId === menuId;
         return (
             <div className="project-actions-menu action-menu" ref={menuOpen ? actionMenuRef : null}>
@@ -1777,20 +1824,32 @@ export default function Dashboard() {
                     aria-expanded={menuOpen}
                     aria-controls={`${menuId}-menu`}
                     aria-label={label}
-                    onClick={(event) => toggleActionMenu(menuId, event.currentTarget, estimatedHeight)}
+                    onClick={() => toggleActionMenu(menuId)}
                 >
                     <Menu size={16} aria-hidden="true" />
                 </button>
-                {menuOpen && (
-                    <div className={`project-actions-dropdown action-menu-dropdown placement-${actionMenuPlacement}`} id={`${menuId}-menu`} role="menu" aria-label={label}>
+                {menuOpen && createPortal(
+                    <div
+                        ref={actionMenuPopupRef}
+                        className="project-actions-dropdown action-menu-dropdown"
+                        id={`${menuId}-menu`}
+                        role="menu"
+                        aria-label={label}
+                        style={{
+                            left: actionMenuPosition?.left ?? 0,
+                            top: actionMenuPosition?.top ?? 0,
+                            visibility: actionMenuPosition ? 'visible' : 'hidden',
+                        }}
+                    >
                         {items.map(renderActionMenuItem)}
-                    </div>
+                    </div>,
+                    document.body,
                 )}
             </div>
         );
     };
 
-    const renderJobRow = (job, overview = false, compact = false) => {
+    const renderJobRow = (job, overview = false, compact = false, active = false) => {
         const expanded = expandedJobId === job.jobId;
         const openDetails = () => {
             if (compact) navigate(`/app/jobs/${encodeURIComponent(job.jobId)}`);
@@ -1800,7 +1859,7 @@ export default function Dashboard() {
             {
                 icon: Eye,
                 key: 'details',
-                label: expanded ? 'Hide details' : 'View details',
+                label: compact ? 'View details' : expanded ? 'Hide details' : 'View details',
                 onClick: openDetails,
             },
             ...(ACTIVE_STATUSES.has(job.status) ? [{
@@ -1821,7 +1880,10 @@ export default function Dashboard() {
         ];
         return (
             <Fragment key={job.jobId}>
-                <tr className="data-row">
+                <tr
+                    className={`data-row${active ? ' active-job-row' : ''}`}
+                    style={active ? { '--row-progress': `${progressPercent(job)}%` } : undefined}
+                >
                     {overview ? (
                         <>
                             <td data-label="Job">
@@ -1845,19 +1907,34 @@ export default function Dashboard() {
                                     {job.project?.name && <span>{job.project.name}</span>}
                                 </div>
                             </td>
-                            <td data-label="Status"><StatusPill status={job.status} /></td>
+                            <td data-label={active ? 'Status / progress' : 'Status'}>
+                                {active ? (
+                                    <div className="active-job-status">
+                                        <StatusPill status={job.status} />
+                                        <ProgressBar job={job} />
+                                    </div>
+                                ) : <StatusPill status={job.status} />}
+                            </td>
                             <td data-label="Submitted">{formatDate(job.createdAt)}</td>
                             <td data-label="Duration / cost">
                                 <div className="table-money">
-                                    <span>{job.status === 'COMPLETED' ? formatDuration(job.billableSeconds) : '—'}</span>
-                                    <small>{job.status === 'COMPLETED' ? formatUsd(job.priceUsd) : 'No charge'}</small>
+                                    <span>{job.status === 'COMPLETED' ? formatDuration(job.billableSeconds) : active ? 'In progress' : '—'}</span>
+                                    <small>{job.status === 'COMPLETED' ? formatUsd(job.priceUsd) : active ? 'Cost on completion' : 'No charge'}</small>
                                 </div>
                             </td>
                             <td data-label="Actions">
                                 <div className="table-actions">
-                                    <button className="button compact-button" type="button" onClick={openDetails}>
-                                        <Eye size={15} /> Details
-                                    </button>
+                                    {active ? (
+                                        <ActionMenu
+                                            menuId={`job-actions-${job.jobId}`}
+                                            label={`Actions for job ${job.jobId}`}
+                                            items={jobActionItems}
+                                        />
+                                    ) : (
+                                        <button className="button compact-button" type="button" onClick={openDetails}>
+                                            <Eye size={15} /> Details
+                                        </button>
+                                    )}
                                 </div>
                             </td>
                         </>
@@ -1929,9 +2006,9 @@ export default function Dashboard() {
         );
     };
 
-    const renderJobTable = (rows, label, overview = false, compact = false) => (
+    const renderJobTable = (rows, label, overview = false, compact = false, active = false) => (
         <div className="data-table-wrap queue-table" aria-live="polite">
-            <table className={`data-table queue-job-table${compact ? ' queue-job-table-compact' : overview ? ' queue-job-table-overview' : ''}`} aria-label={label}>
+            <table className={`data-table queue-job-table${compact ? ' queue-job-table-compact' : overview ? ' queue-job-table-overview' : ''}${active ? ' queue-job-table-active' : ''}`} aria-label={label}>
                 <thead>
                     <tr>
                         {overview ? (
@@ -1944,7 +2021,7 @@ export default function Dashboard() {
                         ) : compact ? (
                             <>
                                 <th scope="col">Job / file</th>
-                                <th scope="col">Status</th>
+                                <th scope="col">{active ? 'Status / progress' : 'Status'}</th>
                                 <th scope="col">Submitted</th>
                                 <th scope="col">Duration / cost</th>
                                 <th scope="col">Actions</th>
@@ -1962,12 +2039,12 @@ export default function Dashboard() {
                         )}
                     </tr>
                 </thead>
-                <tbody>{rows.map((job) => renderJobRow(job, overview, compact))}</tbody>
+                <tbody>{rows.map((job) => renderJobRow(job, overview, compact, active))}</tbody>
             </table>
         </div>
     );
 
-    const renderJobSection = (title, description, rows, emptyTitle, emptyText, page, onPageChange, compact = false) => {
+    const renderJobSection = (title, description, rows, emptyTitle, emptyText, page, onPageChange, compact = false, active = false) => {
         const pagination = paginateItems(rows, page);
         return (
             <section className="queue-section">
@@ -1980,7 +2057,7 @@ export default function Dashboard() {
                 </div>
                 {rows.length === 0 ? <EmptyState title={emptyTitle} text={emptyText} /> : (
                     <>
-                        {renderJobTable(pagination.items, title, false, compact)}
+                        {renderJobTable(pagination.items, title, false, compact, active)}
                         <PaginationControls label={title} totalItems={rows.length} page={pagination.page} onPageChange={onPageChange} />
                     </>
                 )}
@@ -2854,7 +2931,6 @@ export default function Dashboard() {
                                                     menuId={`project-actions-${project.id}`}
                                                     label={`Project actions for ${project.name}`}
                                                     items={projectActionItems}
-                                                    estimatedHeight={isEditing ? PROJECT_ACTION_MENU_HEIGHT.editing : PROJECT_ACTION_MENU_HEIGHT.default}
                                                 />
                                             </td>
                                         </tr>
@@ -3193,7 +3269,7 @@ export default function Dashboard() {
                         />
                     ) : (
                         <div className="queue-stack">
-                            {renderJobSection('Active queue', 'Submitted, queued, and running renders ordered by newest first.', activeJobs, 'No active jobs', 'Running work will be pinned here as soon as it is submitted.', activeJobsPage, setActiveJobsPage)}
+                            {renderJobSection('Active queue', 'Submitted, queued, and running renders ordered by newest first.', activeJobs, 'No active jobs', 'Running work will be pinned here as soon as it is submitted.', activeJobsPage, setActiveJobsPage, true, true)}
                             {renderJobSection('History', 'Completed, failed, cancelled, and archived outcomes.', historyJobs, 'No history in this view', 'Completed and terminal jobs appear here after processing.', historyJobsPage, setHistoryJobsPage, true)}
                         </div>
                     )
@@ -3303,6 +3379,12 @@ export default function Dashboard() {
                                                             menuId={`file-actions-${file.id || file.jobId || file.resultKey}`}
                                                             label={`Actions for file ${file.fileName || file.resultKey || file.jobId}`}
                                                             items={[
+                                                                ...(file.jobId ? [{
+                                                                    icon: Eye,
+                                                                    key: 'details',
+                                                                    label: 'View render details',
+                                                                    onClick: () => navigate(`/app/jobs/${encodeURIComponent(file.jobId)}`),
+                                                                }] : []),
                                                                 isZipFile ? {
                                                                     icon: FileArchive,
                                                                     key: 'open',
@@ -3336,6 +3418,15 @@ export default function Dashboard() {
                                                         />
                                                     ) : (
                                                         <>
+                                                            {file.jobId && (
+                                                                <button
+                                                                    className="button compact-button"
+                                                                    type="button"
+                                                                    onClick={() => navigate(`/app/jobs/${encodeURIComponent(file.jobId)}`)}
+                                                                >
+                                                                    <Eye size={15} /> Details
+                                                                </button>
+                                                            )}
                                                             <button className="button compact-button" type="button" disabled><ExternalLink size={15} /> Open</button>
                                                             <button className="button compact-button" type="button" disabled><Copy size={15} /> Copy link</button>
                                                         </>
@@ -3417,6 +3508,13 @@ export default function Dashboard() {
                                                     <div className="table-meta">
                                                         <span>{job.jobId}</span>
                                                         <span>{renderTypeLabel(job)}</span>
+                                                        <button
+                                                            className="table-details-link"
+                                                            type="button"
+                                                            onClick={() => navigate(`/app/jobs/${encodeURIComponent(job.jobId)}`)}
+                                                        >
+                                                            <Eye size={12} /> Details
+                                                        </button>
                                                     </div>
                                                 </td>
                                                 <td data-label="Project">{projectLabel(job)}</td>

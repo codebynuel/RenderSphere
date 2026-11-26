@@ -1034,6 +1034,11 @@ export default function Dashboard() {
     useLayoutEffect(() => {
         if (!openActionMenuId) return undefined;
 
+        const popupElement = actionMenuPopupRef.current;
+        if (popupElement?.showPopover && !popupElement.matches(':popover-open')) {
+            popupElement.showPopover();
+        }
+
         const handleViewportChange = () => updateActionMenuPosition(openActionMenuId);
         handleViewportChange();
         window.addEventListener('resize', handleViewportChange);
@@ -1832,6 +1837,7 @@ export default function Dashboard() {
                     <div
                         ref={actionMenuPopupRef}
                         className="project-actions-dropdown action-menu-dropdown"
+                        popover="manual"
                         id={`${menuId}-menu`}
                         role="menu"
                         aria-label={label}

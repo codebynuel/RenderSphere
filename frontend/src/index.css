@@ -2261,8 +2261,10 @@ input:focus {
 
 .project-actions-dropdown {
     position: fixed;
+    inset: auto;
     top: 0;
     right: auto;
+    margin: 0;
     z-index: 130;
     width: max-content;
     min-width: min(168px, calc(100vw - 16px));

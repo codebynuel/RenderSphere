@@ -445,7 +445,7 @@ export default function Dashboard() {
     const initialLoadUserIdRef = useRef(null);
     const jobFilterLoadRef = useRef({ userId: null, status: jobStatusFilter, search: jobSearchQuery });
     const fileFilterLoadRef = useRef({ userId: null, search: fileSearchQuery });
-    const paypalReturnHandledRef = useRef(null);
+    const paypalCheckoutHandledRef = useRef(null);
     const viewTeamDetailRef = useRef(null);
     const projectCreateTriggerRef = useRef(null);
     const projectCreateWasOpenRef = useRef(false);
@@ -1222,6 +1222,24 @@ export default function Dashboard() {
         }
     }, [capturingOrderId, loadRechargeHistory, refreshCurrentUser]);
 
+    const handleCancelPayPalOrder = useCallback(async (providerOrderId) => {
+        if (!providerOrderId) return;
+        try {
+            const data = await api(`/api/billing/paypal/orders/${encodeURIComponent(providerOrderId)}/cancel`, {
+                method: 'POST',
+                body: '{}',
+            });
+            if (data.order) {
+                setRecharges((current) => sortByCreatedDesc([data.order, ...current.filter((order) => order.id !== data.order.id)]));
+            }
+            await loadRechargeHistory({ page: 1 });
+            toast('PayPal checkout cancelled. No credits were added.');
+        } catch (error) {
+            toast.error(error.message || 'Failed to record PayPal checkout cancellation');
+            loadRechargeHistory({ page: 1 });
+        }
+    }, [loadRechargeHistory]);
+
     const handleStartNowPaymentsCustomTopUp = async (event) => {
         event.preventDefault();
         if (creatingCustomNp || creatingNpPackageId) return;
@@ -1261,14 +1279,17 @@ export default function Dashboard() {
     useEffect(() => {
         if (!user?.id || typeof window === 'undefined') return undefined;
         const params = new URLSearchParams(window.location.search);
-        const isPayPalReturn = params.get('paypal') === 'return';
+        const paypalAction = params.get('paypal');
+        if (paypalAction !== 'return' && paypalAction !== 'cancel') return undefined;
         const providerOrderId = params.get('token') || params.get('orderId') || params.get('providerOrderId');
-        if (!isPayPalReturn || !providerOrderId) return undefined;
-        if (paypalReturnHandledRef.current === providerOrderId) return undefined;
-        paypalReturnHandledRef.current = providerOrderId;
+        if (!providerOrderId) return undefined;
+        const handledKey = `${paypalAction}:${providerOrderId}`;
+        if (paypalCheckoutHandledRef.current === handledKey) return undefined;
+        paypalCheckoutHandledRef.current = handledKey;
         setActiveView('billing');
         const timer = window.setTimeout(() => {
-            handleCapturePayPalOrder(providerOrderId);
+            if (paypalAction === 'return') handleCapturePayPalOrder(providerOrderId);
+            else handleCancelPayPalOrder(providerOrderId);
             params.delete('paypal');
             params.delete('token');
             params.delete('PayerID');
@@ -1278,7 +1299,7 @@ export default function Dashboard() {
             window.history.replaceState({}, '', `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`);
         }, 0);
         return () => window.clearTimeout(timer);
-    }, [handleCapturePayPalOrder, user?.id]);
+    }, [handleCancelPayPalOrder, handleCapturePayPalOrder, user?.id]);
 
     const loadMoreRecharges = () => {
         if (!paginationMeta.billingHistory?.hasNextPage || loading.billingHistory) return;
@@ -3787,11 +3808,11 @@ export default function Dashboard() {
                                                     </div>
                                                 </td>
                                                 <td data-label="Action">
-                                                    {order.status === 'CAPTURED' ? <span className="muted">Complete</span> : (
+                                                    {order.status === 'CAPTURED' ? <span className="muted">Complete</span> : order.status === 'FAILED' ? <span className="muted">Failed</span> : order.provider === 'PAYPAL' && order.status === 'CREATED' ? (
                                                         <button className="button compact-button" type="button" onClick={() => handleCapturePayPalOrder(order.providerOrderId)} disabled={capturingOrderId === order.providerOrderId}>
                                                             {capturingOrderId === order.providerOrderId ? 'Capturing...' : 'Confirm capture'}
                                                         </button>
-                                                    )}
+                                                    ) : <span className="muted">Pending</span>}
                                                 </td>
                                             </tr>
                                         ))}

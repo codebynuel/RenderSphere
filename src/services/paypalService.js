@@ -18,6 +18,8 @@ const PAYPAL_API_BASE = {
 
 const COMPLETED_CAPTURE_STATUSES = new Set(['COMPLETED']);
 const CAPTURED_ORDER_STATUSES = new Set(['COMPLETED', 'APPROVED']);
+const TERMINAL_CAPTURE_ISSUES = new Set(['ORDER_ALREADY_VOIDED', 'ORDER_EXPIRED', 'ORDER_NOT_FOUND']);
+const PAYPAL_TOP_UP_ORDER_EXPIRY_MS = 4 * 60 * 60 * 1000;
 const TOP_UP_TYPES = Object.freeze({
   PACKAGE: 'PACKAGE',
   CUSTOM: 'CUSTOM',
@@ -36,6 +38,22 @@ function safeJson(value) {
 
 function moneyString(value) {
   return microsToMoneyString(moneyToMicros(value));
+}
+
+export function formatPayPalAmount(value, currency) {
+  const maximumFractionDigits = new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency,
+  }).resolvedOptions().maximumFractionDigits;
+  const [whole, fraction = ''] = moneyString(value).split('.');
+  const normalizedFraction = fraction.replace(/0+$/, '');
+
+  if (normalizedFraction.length > maximumFractionDigits) {
+    throw createHttpError(`PayPal supports at most ${maximumFractionDigits} decimal places for ${currency}.`, 400);
+  }
+
+  if (maximumFractionDigits === 0) return whole;
+  return `${whole}.${normalizedFraction.padEnd(maximumFractionDigits, '0')}`;
 }
 
 function moneyNumber(value) {
@@ -192,12 +210,12 @@ function approvalLinkFromOrder(order) {
 
 function configuredReturnUrl() {
   if (!config.publicUrl) return undefined;
-  return `${config.publicUrl.replace(/\/$/, '')}/dashboard?view=billing&paypal=return`;
+  return `${config.publicUrl.replace(/\/$/, '')}/app?view=billing&paypal=return`;
 }
 
 function configuredCancelUrl() {
   if (!config.publicUrl) return undefined;
-  return `${config.publicUrl.replace(/\/$/, '')}/dashboard?view=billing&paypal=cancel`;
+  return `${config.publicUrl.replace(/\/$/, '')}/app?view=billing&paypal=cancel`;
 }
 
 async function createProviderOrder({ userId, topUp, requestId, origin }) {
@@ -214,7 +232,7 @@ async function createProviderOrder({ userId, topUp, requestId, origin }) {
       description: topUp.description,
       amount: {
         currency_code: topUp.currency,
-        value: moneyString(topUp.amountUsd),
+        value: formatPayPalAmount(topUp.amountUsd, topUp.currency),
       },
     }],
     application_context: {
@@ -376,6 +394,66 @@ export async function createPayPalTopUpOrder({ userId, packageId, customAmount, 
   return { order, package: topUp.package || null, topUp };
 }
 
+export async function cancelPayPalTopUpOrder({ userId, providerOrderId }) {
+  if (!userId) throw createHttpError('Authentication required.', 401);
+  const normalizedProviderOrderId = String(providerOrderId || '').trim();
+  if (!normalizedProviderOrderId) throw createHttpError('PayPal order id is required.', 400);
+
+  const existingOrder = await prisma.prepaidTopUpOrder.findFirst({
+    where: { userId, provider: 'PAYPAL', providerOrderId: normalizedProviderOrderId },
+  });
+  if (!existingOrder) throw createHttpError('PayPal top-up order was not found.', 404);
+  if (existingOrder.status !== 'CREATED') return { order: existingOrder, cancelled: false };
+
+  const now = new Date();
+  const result = await prisma.prepaidTopUpOrder.updateMany({
+    where: { id: existingOrder.id, status: 'CREATED', creditTransactionId: null },
+    data: {
+      status: 'FAILED',
+      providerStatus: 'CANCELLED',
+      failureReason: 'PayPal checkout was cancelled before capture.',
+      failedAt: now,
+    },
+  });
+  const order = await prisma.prepaidTopUpOrder.findUnique({ where: { id: existingOrder.id } });
+  if (!order) throw createHttpError('PayPal top-up order was not found.', 404);
+  return { order, cancelled: result.count > 0 };
+}
+
+export async function expireStalePayPalTopUpOrders({ now = new Date() } = {}) {
+  const cutoff = new Date(now.getTime() - PAYPAL_TOP_UP_ORDER_EXPIRY_MS);
+  const result = await prisma.prepaidTopUpOrder.updateMany({
+    where: {
+      provider: 'PAYPAL',
+      status: 'CREATED',
+      creditTransactionId: null,
+      createdAt: { lt: cutoff },
+    },
+    data: {
+      status: 'FAILED',
+      providerStatus: 'EXPIRED',
+      failureReason: 'PayPal checkout was not completed within 4 hours.',
+      failedAt: now,
+    },
+  });
+
+  if (result.count > 0) {
+    logger.info('Expired stale PayPal top-up orders', {
+      context: 'billing_paypal',
+      count: result.count,
+      expiredBefore: cutoff.toISOString(),
+    });
+  }
+  return result.count;
+}
+
+function captureIssueFromError(error) {
+  const detail = Array.isArray(error?.providerData?.details)
+    ? error.providerData.details.find((item) => typeof item?.issue === 'string')
+    : null;
+  return detail?.issue || null;
+}
+
 export async function capturePayPalTopUpOrder({ userId, providerOrderId, requestId }) {
   if (!userId) throw createHttpError('Authentication required.', 401);
   const normalizedProviderOrderId = String(providerOrderId || '').trim();
@@ -389,10 +467,50 @@ export async function capturePayPalTopUpOrder({ userId, providerOrderId, request
   if (existingOrder.status === 'CAPTURED' && existingOrder.creditTransactionId) {
     return { order: existingOrder, transaction: existingOrder.creditTransaction, idempotent: true };
   }
+  if (existingOrder.status !== 'CREATED') {
+    throw createHttpError('This PayPal top-up order is no longer available for capture.', 409);
+  }
 
   const topUpType = normalizeTopUpType(existingOrder.topUpType, existingOrder.packageId);
-  const captureResult = await captureProviderOrder(normalizedProviderOrderId, requestId);
-  const capture = captureFromProviderOrder(captureResult, existingOrder.amountUsd, existingOrder.currency);
+  let captureResult;
+  let capture;
+  try {
+    captureResult = await captureProviderOrder(normalizedProviderOrderId, requestId);
+    capture = captureFromProviderOrder(captureResult, existingOrder.amountUsd, existingOrder.currency);
+  } catch (error) {
+    const issue = captureIssueFromError(error);
+    const terminalFailure = error.providerStatus === 404
+      || error.providerStatus === 410
+      || TERMINAL_CAPTURE_ISSUES.has(issue);
+    const metadata = existingOrder.metadata && typeof existingOrder.metadata === 'object'
+      ? existingOrder.metadata
+      : {};
+    const now = new Date();
+    const updateData = {
+      metadata: safeJson({
+        ...metadata,
+        lastCaptureAttempt: {
+          at: now.toISOString(),
+          providerStatus: error.providerStatus || null,
+          issue,
+          requestId: requestId || null,
+        },
+      }),
+    };
+
+    if (terminalFailure) {
+      updateData.status = 'FAILED';
+      updateData.providerStatus = issue || `HTTP_${error.providerStatus}`;
+      updateData.failureReason = 'PayPal order expired or was voided before capture.';
+      updateData.failedAt = now;
+    }
+
+    await prisma.prepaidTopUpOrder.updateMany({
+      where: { id: existingOrder.id, status: 'CREATED', creditTransactionId: null },
+      data: updateData,
+    });
+    throw error;
+  }
   if (config.paypal.mock) {
     capture.amountUsd = moneyString(existingOrder.amountUsd);
     capture.currency = existingOrder.currency;

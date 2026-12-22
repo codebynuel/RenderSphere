@@ -21,12 +21,19 @@ export function getModalResultKey(data) {
   return data?.output?.result_key || data?.output?.resultKey || data?.output?.key || data?.result_key || data?.resultKey || null;
 }
 
-export function getModalExecutionSeconds(data, job) {
+export function getModalReportedExecutionSeconds(data) {
   const executionMs = Number(data?.executionTimeMs ?? data?.executionTime ?? data?.output?.executionTimeMs);
   if (Number.isFinite(executionMs) && executionMs > 0) return Math.max(1, Math.ceil(executionMs / 1000));
 
   const durationSeconds = Number(data?.durationSeconds ?? data?.duration_seconds ?? data?.output?.durationSeconds ?? data?.output?.duration_seconds);
   if (Number.isFinite(durationSeconds) && durationSeconds > 0) return Math.max(1, Math.ceil(durationSeconds));
+
+  return null;
+}
+
+export function getModalExecutionSeconds(data, job) {
+  const reportedSeconds = getModalReportedExecutionSeconds(data);
+  if (reportedSeconds !== null) return reportedSeconds;
 
   const startedAt = new Date(job?.dispatchedAt || job?.createdAt || Date.now()).getTime();
   if (!Number.isFinite(startedAt)) return 1;

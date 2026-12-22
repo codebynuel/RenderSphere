@@ -5,7 +5,7 @@ import { logger, withRequest } from '../../helpers/logger.js';
 import { prisma } from '../db.js';
 import { publicUser } from '../services/authService.js';
 import { reserveRenderCredits } from '../services/creditService.js';
-import { buildRenderInput, estimateRenderCostUsd, normalizeMoneyInput, normalizeRenderSettings, releaseJobReservation, resolveRenderBudget, sanitizeRenderError, serializeJob, validateRenderChoices } from '../services/jobService.js';
+import { buildRenderInput, estimateRenderCostUsd, normalizeMoneyInput, normalizeRenderSettings, persistModalStatus, releaseJobReservation, resolveRenderBudget, sanitizeRenderError, serializeJob, validateRenderChoices } from '../services/jobService.js';
 import { cancelModalJob, startModalRender } from '../services/modalService.js';
 import { createUploadUrl, getObjectMetadata, isSafeFileName, isSafeObjectKey } from '../services/storageService.js';
 import { userCanSubmitToProject } from '../services/projectService.js';
@@ -50,6 +50,7 @@ export function createRenderController({
       const rawContentHash = req.body.contentHash;
       const contentHash = typeof rawContentHash === 'string' ? rawContentHash.toLowerCase() : null;
       const reuseFileKey = req.body.reuseFileKey;
+      const manualReuse = req.body.manualReuse;
 
       if (!isSafeFileName(fileName)) return res.status(400).json({ error: 'Invalid fileName' });
       if (!Number.isInteger(fileSizeBytes) || fileSizeBytes <= 0) return res.status(400).json({ error: 'A valid fileSizeBytes value is required' });
@@ -59,6 +60,12 @@ export function createRenderController({
       }
       if (reuseFileKey != null && !isSafeObjectKey(reuseFileKey)) {
         return res.status(400).json({ error: 'Invalid reuseFileKey' });
+      }
+      if (manualReuse != null && typeof manualReuse !== 'boolean') {
+        return res.status(400).json({ error: 'manualReuse must be a boolean' });
+      }
+      if (manualReuse && !reuseFileKey) {
+        return res.status(400).json({ error: 'A prior upload key is required for manual reuse' });
       }
 
       // Enforce access key budget cap before upload
@@ -78,38 +85,48 @@ export function createRenderController({
       }
 
       try {
-        if (reuseFileKey && contentHash) {
+        if (manualReuse) {
           const previousUpload = await prisma.upload.findFirst({
             where: { key: reuseFileKey, userId: req.user.id },
           });
-          if (
-            previousUpload
-            && previousUpload.contentHash === contentHash
-            && Number(previousUpload.fileSizeBytes) === fileSizeBytes
-          ) {
-            const objectKey = previousUpload.objectKey || previousUpload.key;
-            if (isSafeObjectKey(objectKey)) {
-              const metadata = await objectMetadataReader(objectKey);
-              if (
-                Number(metadata?.contentLength) === fileSizeBytes
-                && metadata?.metadata?.['content-sha256'] === contentHash
-              ) {
-                const key = `renders/${req.user.id}/reuse/${randomUUID()}`;
-                await prisma.upload.create({
-                  data: {
-                    key,
-                    objectKey,
-                    contentHash,
-                    userId: req.user.id,
-                    fileName,
-                    fileSizeBytes: BigInt(fileSizeBytes),
-                    used: false,
-                  },
-                });
-                return res.json({ key, reused: true });
-              }
-            }
+          if (!previousUpload) {
+            return res.status(404).json({ error: 'The selected prior upload was not found for this account.' });
           }
+
+          const objectKey = previousUpload.objectKey || previousUpload.key;
+          const storedContentHash = previousUpload.contentHash;
+          const storedFileSizeBytes = Number(previousUpload.fileSizeBytes);
+          if (
+            !isSafeObjectKey(objectKey)
+            || typeof storedContentHash !== 'string'
+            || !/^[a-f0-9]{64}$/i.test(storedContentHash)
+            || !Number.isInteger(storedFileSizeBytes)
+            || storedFileSizeBytes <= 0
+          ) {
+            return res.status(409).json({ error: 'The selected prior upload has invalid storage metadata.' });
+          }
+
+          const metadata = await objectMetadataReader(objectKey);
+          if (
+            Number(metadata?.contentLength) !== storedFileSizeBytes
+            || metadata?.metadata?.['content-sha256'] !== storedContentHash
+          ) {
+            return res.status(409).json({ error: 'The selected prior upload could not be verified in cloud storage.' });
+          }
+
+          const key = `renders/${req.user.id}/reuse/${randomUUID()}`;
+          await prisma.upload.create({
+            data: {
+              key,
+              objectKey,
+              contentHash: storedContentHash,
+              userId: req.user.id,
+              fileName,
+              fileSizeBytes: BigInt(storedFileSizeBytes),
+              used: false,
+            },
+          });
+          return res.json({ key, reused: true, manualReuse: true });
         }
 
         const key = `renders/${req.user.id}/${Date.now()}-${fileName}`;
@@ -126,7 +143,12 @@ export function createRenderController({
           },
         });
 
-        return res.json({ uploadUrl, key, reused: false });
+        return res.json({
+          uploadUrl,
+          key,
+          reused: false,
+          reuseReason: 'automatic_reuse_disabled',
+        });
       } catch (error) {
         logger.error('Failed to prepare R2 upload', withRequest(req, { context: 'storage', error }));
         return res.status(500).json({ error: 'Failed to prepare R2 upload' });
@@ -478,30 +500,34 @@ export function createRenderController({
         let updatedJob = job;
 
         if (providerResult.ok) {
-          updatedJob = await prisma.$transaction(async (tx) => {
-            const cancelledJob = await tx.job.update({
-              where: { jobId },
-              data: {
-                status: 'CANCELLED',
-                dispatchStatus: hasProviderJob ? job.dispatchStatus : 'CANCELLED',
-                cancelledAt: new Date(),
-                billingState: job.reservationReleasedAt ? job.billingState : 'RELEASING',
-                progress: {
-                  ...(job.progress && typeof job.progress === 'object' ? job.progress : {}),
-                  updatedAt: new Date().toISOString(),
+          if (hasProviderJob) {
+            updatedJob = await persistModalStatus(req.user.id, jobId, providerResult.data, { requestId: req.id || req.requestId || null });
+          } else {
+            updatedJob = await prisma.$transaction(async (tx) => {
+              const cancelledJob = await tx.job.update({
+                where: { jobId },
+                data: {
+                  status: 'CANCELLED',
+                  dispatchStatus: 'CANCELLED',
+                  cancelledAt: new Date(),
+                  billingState: job.reservationReleasedAt ? job.billingState : 'RELEASING',
+                  progress: {
+                    ...(job.progress && typeof job.progress === 'object' ? job.progress : {}),
+                    updatedAt: new Date().toISOString(),
+                  },
                 },
-              },
-              include: { project: true },
+                include: { project: true },
+              });
+              await releaseJobReservation({
+                client: tx,
+                job: cancelledJob,
+                reason: 'cancelled',
+                status: 'CANCELLED',
+                extraMetadata: { requestId: req.id || req.requestId || null },
+              });
+              return tx.job.findUnique({ where: { jobId }, include: { project: true } });
             });
-            await releaseJobReservation({
-              client: tx,
-              job: cancelledJob,
-              reason: 'cancelled',
-              status: 'CANCELLED',
-              extraMetadata: { requestId: req.id || req.requestId || null },
-            });
-            return tx.job.findUnique({ where: { jobId }, include: { project: true } });
-          });
+          }
           if (emitJobUpdate) emitJobUpdate(updatedJob, providerResult.data);
         }
 

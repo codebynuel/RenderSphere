@@ -14,6 +14,7 @@ import { accountRateLimitKey, authAttemptRateLimitKey, createRateLimiter, create
 import { prisma } from './src/db.js';
 import { authenticateToken, parseCookieHeader, requireAdmin, requireAuth } from './src/services/authService.js';
 import { fetchModalJobStatus, getModalExecutionSeconds } from './src/services/modalService.js';
+import { expireStalePayPalTopUpOrders } from './src/services/paypalService.js';
 import { jobIsProviderDispatched, persistModalStatus, providerJobIdForJob, serializeJob } from './src/services/jobService.js';
 
 import { createAdminRouter } from './routes/admin.js';
@@ -292,6 +293,22 @@ const activeJobPoller = setInterval(async () => {
   }
 }, activeJobPollIntervalMs);
 
+let paypalTopUpExpirySweepRunning = false;
+async function sweepStalePayPalTopUpOrders() {
+  if (paypalTopUpExpirySweepRunning) return;
+  paypalTopUpExpirySweepRunning = true;
+  try {
+    await expireStalePayPalTopUpOrders();
+  } catch (error) {
+    logger.error('PayPal top-up expiry sweep failed', { context: 'billing_paypal', error });
+  } finally {
+    paypalTopUpExpirySweepRunning = false;
+  }
+}
+
+void sweepStalePayPalTopUpOrders();
+const paypalTopUpExpiryPoller = setInterval(sweepStalePayPalTopUpOrders, 60 * 1000);
+
 function listen(httpServer, listenPort, label) {
   httpServer.listen(listenPort, () => logger.info('HTTP listener started', { context: 'server', label, port: listenPort }));
 }
@@ -305,6 +322,7 @@ if (Number.isInteger(publicHttpPort) && publicHttpPort > 0) {
 async function shutdown(signal) {
   logger.info('Shutdown signal received', { context: 'server', signal });
   clearInterval(activeJobPoller);
+  clearInterval(paypalTopUpExpiryPoller);
   io.close();
   server.close(async () => {
     await rateLimitStore.close();

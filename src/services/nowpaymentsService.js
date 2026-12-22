@@ -175,13 +175,13 @@ function configuredIpnCallbackUrl() {
 function configuredSuccessUrl() {
   const publicUrl = config.nowpayments.publicUrl || config.publicUrl;
   if (!publicUrl) return undefined;
-  return `${publicUrl.replace(/\/$/, '')}/dashboard?view=billing&nowpayments=return`;
+  return `${publicUrl.replace(/\/$/, '')}/app?view=billing&nowpayments=return`;
 }
 
 function configuredCancelUrl() {
   const publicUrl = config.nowpayments.publicUrl || config.publicUrl;
   if (!publicUrl) return undefined;
-  return `${publicUrl.replace(/\/$/, '')}/dashboard?view=billing&nowpayments=cancel`;
+  return `${publicUrl.replace(/\/$/, '')}/app?view=billing&nowpayments=cancel`;
 }
 
 async function readProviderResponse(response, operation) {

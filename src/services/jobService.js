@@ -2,7 +2,7 @@ import { ACTIVE_JOB_STATUSES, VALID_DENOISERS, VALID_ENGINES, VALID_OUTPUT_FORMA
 import { logger } from '../../helpers/logger.js';
 import { prisma } from '../db.js';
 import { chargeRenderCredits, releaseRenderReservation } from './creditService.js';
-import { fetchModalJobStatus, getModalExecutionSeconds, getModalResultKey } from './modalService.js';
+import { fetchModalJobStatus, getModalExecutionSeconds, getModalReportedExecutionSeconds, getModalResultKey } from './modalService.js';
 
 const INTERNAL_ERROR_MARKERS = [
   'modal',
@@ -377,6 +377,7 @@ export async function releaseJobReservation({
   reason,
   status = job?.status,
   amountUsd = unreleasedReservationAmount(job),
+  billingState = reason === 'completed' ? 'SETTLED' : 'RELEASED',
   billedToUserId = null,
   extraMetadata = {},
   requestId = extraMetadata?.requestId || null,
@@ -407,7 +408,7 @@ export async function releaseJobReservation({
     where: { jobId: persistedJobId, userId: job.userId, reservationReleasedAt: null },
     data: {
       reservationReleasedAt: new Date(),
-      billingState: reason === 'completed' ? 'SETTLED' : 'RELEASED',
+      billingState,
       billingMetadata: {
         ...(job.billingMetadata && typeof job.billingMetadata === 'object' ? job.billingMetadata : {}),
         reservationReleaseReason: reason,
@@ -462,8 +463,21 @@ export async function persistModalStatus(userId, jobId, modalData, { requestId =
   logger.debug('Persisting Modal status', { context: 'job_status', requestId, userId, jobId, status, resultKey });
 
   return prisma.$transaction(async (tx) => {
-    if (status === 'COMPLETED' && updateData.resultKey && !job.billedAt) {
-      const billableSeconds = getModalExecutionSeconds(modalData, job);
+    const providerReportedSeconds = getModalReportedExecutionSeconds(modalData);
+    const hasBillableRuntime = status === 'COMPLETED' || providerReportedSeconds > 0;
+    if (!job.billedAt && (status === 'FAILED' || status === 'CANCELLED') && !hasBillableRuntime) {
+      updateData.billableSeconds = 0;
+      updateData.priceUsd = 0;
+    }
+
+    const shouldBill = !job.billedAt
+      && ['COMPLETED', 'FAILED', 'CANCELLED'].includes(status)
+      && hasBillableRuntime;
+
+    if (shouldBill) {
+      const billableSeconds = status === 'COMPLETED'
+        ? getModalExecutionSeconds(modalData, job)
+        : providerReportedSeconds;
       const uncappedPriceUsd = roundMoney(billableSeconds * config.renderPricePerSecondUsd);
       const priceUsd = roundMoney(Math.max(uncappedPriceUsd, config.minimumJobChargeUsd));
       const reservationAmount = unreleasedReservationAmount(job);
@@ -492,7 +506,7 @@ export async function persistModalStatus(userId, jobId, modalData, { requestId =
         const jobBillingMeta = job.billingMetadata && typeof job.billingMetadata === 'object' ? job.billingMetadata : {};
         const billedToUserId = jobBillingMeta.billedToUserId || userId;
 
-        logger.info('Settling completed render billing', {
+        logger.info('Settling render billing', {
           context: 'billing',
           requestId,
           userId,
@@ -507,11 +521,12 @@ export async function persistModalStatus(userId, jobId, modalData, { requestId =
           await releaseJobReservation({
             client: tx,
             job: currentJob,
-            reason: 'completed',
+            reason: status.toLowerCase(),
             status,
             amountUsd: releaseAmount,
+            billingState: 'SETTLED',
             billedToUserId,
-            extraMetadata: { requestId, chargedUsd: priceUsd, uncappedPriceUsd },
+            extraMetadata: { requestId, chargedUsd: priceUsd, uncappedPriceUsd, status },
           });
         }
 
@@ -547,7 +562,12 @@ export async function persistModalStatus(userId, jobId, modalData, { requestId =
         reason: status.toLowerCase(),
         status,
         billedToUserId: failBillingMeta.billedToUserId || userId,
-        extraMetadata: { requestId, error: updateData.error || null },
+        extraMetadata: {
+          requestId,
+          error: updateData.error || null,
+          providerExecutionTimeUnavailable: !hasBillableRuntime,
+          billableSeconds: providerReportedSeconds || 0,
+        },
       });
     } else {
       await tx.job.updateMany({ where: { jobId, userId }, data: updateData });

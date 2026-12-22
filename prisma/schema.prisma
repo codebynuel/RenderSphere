@@ -106,6 +106,7 @@ model Upload {
   key           String   @id
   objectKey     String?
   contentHash   String?
+  documentFingerprint String?
   userId        String
   fileName      String
   fileSizeBytes BigInt
@@ -116,6 +117,8 @@ model Upload {
 
   @@index([userId])
   @@index([createdAt])
+  @@index([userId, contentHash, fileSizeBytes, createdAt])
+  @@index([userId, documentFingerprint, createdAt])
 }
 
 model Project {

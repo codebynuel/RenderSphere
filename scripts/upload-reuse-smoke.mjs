@@ -136,27 +136,82 @@ try {
       fileName: 'scene.blend',
       fileSizeBytes: 1024,
       contentHash,
-      reuseFileKey: originalUploadKey,
     },
     user: { id: user.id },
   }, reuseResponse);
 
-  if (reuseResponse.statusCode !== 200 || reuseResponse.body?.reused !== true || reuseResponse.body.uploadUrl) {
-    throw new Error('Matching uploaded content was not reused with a fresh submission key.');
+  if (reuseResponse.statusCode !== 200 || reuseResponse.body?.reused !== false || !reuseResponse.body.uploadUrl) {
+    throw new Error('An ordinary upload unexpectedly reused previously uploaded content.');
   }
-  if (uploadUrlCalls !== 0 || metadataKeys.length !== 1 || metadataKeys[0] !== objectKey) {
-    throw new Error('Reuse did not validate the existing storage object or unexpectedly created a new upload URL.');
+  if (uploadUrlCalls !== 1 || metadataKeys.length !== 0) {
+    throw new Error('An ordinary upload did not request a fresh upload URL.');
   }
 
   const freshUpload = await prisma.upload.findUnique({ where: { key: reuseResponse.body.key } });
-  if (!freshUpload || freshUpload.objectKey !== objectKey || freshUpload.used) {
-    throw new Error('Reused content did not receive a fresh one-use key pointing at the existing object.');
+  if (
+    !freshUpload
+    || freshUpload.objectKey === objectKey
+    || freshUpload.used
+    || freshUpload.contentHash !== contentHash
+    || freshUpload.fileSizeBytes !== 1024n
+  ) {
+    throw new Error('An ordinary upload did not receive a fresh upload record.');
+  }
+
+  const manualReuseResponse = createResponse();
+  await controller.getUploadUrl({
+    body: {
+      fileName: 'scene.blend',
+      fileSizeBytes: 512,
+      contentHash: 'd'.repeat(64),
+      reuseFileKey: originalUploadKey,
+      manualReuse: true,
+    },
+    user: { id: user.id },
+  }, manualReuseResponse);
+  if (
+    manualReuseResponse.statusCode !== 200
+    || manualReuseResponse.body?.reused !== true
+    || manualReuseResponse.body?.manualReuse !== true
+    || manualReuseResponse.body.uploadUrl
+  ) {
+    throw new Error('Manual reuse did not explicitly reuse the selected prior upload.');
+  }
+  const manualUpload = await prisma.upload.findUnique({ where: { key: manualReuseResponse.body.key } });
+  if (!manualUpload || manualUpload.objectKey !== objectKey || manualUpload.contentHash !== contentHash || manualUpload.fileSizeBytes !== 1024n) {
+    throw new Error('Manual reuse did not create a fresh key for the verified stored object.');
+  }
+  if (uploadUrlCalls !== 1 || metadataKeys.length !== 1 || metadataKeys[0] !== objectKey) {
+    throw new Error('Manual reuse unexpectedly requested a new upload or skipped cloud verification.');
+  }
+
+  const otherUser = await prisma.user.create({
+    data: {
+      email: `upload-reuse-other-${Date.now()}@example.com`,
+      passwordHash: 'smoke-test-hash',
+      passwordSalt: 'smoke-test-salt',
+      starterBalanceUsd: 100,
+    },
+  });
+  const unauthorizedReuseResponse = createResponse();
+  await controller.getUploadUrl({
+    body: {
+      fileName: 'scene.blend',
+      fileSizeBytes: 1024,
+      contentHash,
+      reuseFileKey: originalUploadKey,
+      manualReuse: true,
+    },
+    user: { id: otherUser.id },
+  }, unauthorizedReuseResponse);
+  if (unauthorizedReuseResponse.statusCode !== 404 || metadataKeys.length !== 1) {
+    throw new Error("Manual reuse allowed selecting another account's upload.");
   }
 
   const renderResponse = createResponse();
   await controller.triggerRender({
     body: {
-      fileKey: reuseResponse.body.key,
+      fileKey: manualReuseResponse.body.key,
       engine: 'CYCLES',
       outputFormat: 'PNG',
       denoiser: 'NONE',
@@ -168,7 +223,7 @@ try {
   const renderedJob = renderResponse.body?.jobId
     ? await prisma.job.findUnique({ where: { jobId: renderResponse.body.jobId } })
     : null;
-  const usedFreshUpload = await prisma.upload.findUnique({ where: { key: reuseResponse.body.key } });
+  const usedFreshUpload = await prisma.upload.findUnique({ where: { key: manualReuseResponse.body.key } });
   if (renderResponse.statusCode !== 200 || !renderedJob || renderedJob.fileKey !== objectKey || renderedJob.settings?.fileKey !== objectKey) {
     throw new Error(`Render did not resolve the fresh submission key to the original object: ${renderResponse.body?.error || 'no job returned'}.`);
   }
@@ -186,11 +241,51 @@ try {
     },
     user: { id: user.id },
   }, mismatchResponse);
-  if (mismatchResponse.statusCode !== 200 || mismatchResponse.body?.reused !== false || !mismatchResponse.body.uploadUrl) {
-    throw new Error('A content mismatch did not fall back to a normal upload.');
+  if (
+    mismatchResponse.statusCode !== 200
+    || mismatchResponse.body?.reused !== false
+    || !mismatchResponse.body.uploadUrl
+    || mismatchResponse.body.reuseReason !== 'automatic_reuse_disabled'
+  ) {
+    throw new Error('A normal submission with a previous key did not request a fresh upload.');
   }
-  if (metadataKeys.length !== 1 || uploadUrlCalls !== 1) {
-    throw new Error('A content mismatch was not rejected before attempting to reuse the existing object.');
+  if (metadataKeys.length !== 1 || uploadUrlCalls !== 2) {
+    throw new Error('A normal submission attempted to reuse a previous upload.');
+  }
+  const mismatchUpload = await prisma.upload.findUnique({ where: { key: mismatchResponse.body.key } });
+  if (!mismatchUpload || mismatchUpload.objectKey === objectKey) {
+    throw new Error('A new upload did not receive its own storage object key.');
+  }
+
+  const unverifiedController = createRenderController({
+    uploadUrlCreator: async () => {
+      uploadUrlCalls += 1;
+      return 'https://upload.invalid/unverified';
+    },
+    objectMetadataReader: async () => ({
+      contentLength: 1024,
+      metadata: { 'content-sha256': 'b'.repeat(64) },
+    }),
+  });
+  const unverifiedResponse = createResponse();
+  await unverifiedController.getUploadUrl({
+    body: {
+      fileName: 'scene.blend',
+      fileSizeBytes: 1024,
+      contentHash,
+      reuseFileKey: originalUploadKey,
+      manualReuse: true,
+    },
+    user: { id: user.id },
+  }, unverifiedResponse);
+  if (
+    unverifiedResponse.statusCode !== 409
+    || unverifiedResponse.body?.reused !== undefined
+  ) {
+    throw new Error('An unverified manual reuse did not fail explicitly.');
+  }
+  if (uploadUrlCalls !== 2) {
+    throw new Error('An unverified manual reuse unexpectedly requested a new upload.');
   }
 
   console.log('Upload reuse smoke test passed.');

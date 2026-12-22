@@ -3,6 +3,7 @@ import express from 'express';
 import { asyncHandler } from '../src/controllers/controllerUtils.js';
 import { buildPaginationMeta, parsePaginationQuery } from '../src/controllers/pagination.js';
 import {
+  cancelPayPalTopUpOrder,
   capturePayPalTopUpOrder,
   createPayPalTopUpOrder,
   getPayPalCustomTopUpConfig,
@@ -126,6 +127,18 @@ function createBillingRouter({ accountRateLimit, requireAuth }) {
       order: serializeTopUpOrder(result.order),
       idempotent: Boolean(result.idempotent),
       transactionId: result.transaction?.id || result.order?.creditTransactionId || null,
+    });
+  }));
+
+  router.post('/paypal/orders/:providerOrderId/cancel', accountRateLimit, asyncHandler(async (req, res) => {
+    const result = await cancelPayPalTopUpOrder({
+      userId: req.user.id,
+      providerOrderId: req.params.providerOrderId,
+    });
+
+    res.json({
+      order: serializeTopUpOrder(result.order),
+      cancelled: Boolean(result.cancelled),
     });
   }));
 

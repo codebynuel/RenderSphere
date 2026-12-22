@@ -1,7 +1,7 @@
 bl_info = {
     "name": "RenderSphere Extension",
     "author": "Ella",
-    "version": (1, 15, 0),
+    "version": (1, 18, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar > RenderSphere",
     "category": "Render",
@@ -11,19 +11,17 @@ import bpy
 import os
 import json
 import hashlib
-import ssl
 import urllib.request
 import urllib.error
 import http.client
 import time
 import platform
+import re
 from urllib.parse import urlparse
-
-# Relaxed SSL for Cloudflare tunnel compatibility
-ssl._create_default_https_context = ssl._create_unverified_context
 
 DEFAULT_SERVER_URL = ""  # MUST be set via RENDERSPHERE_PUBLIC_URL at package time
 DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024 * 1024
+MANUAL_UPLOAD_CACHE_TTL_SECONDS = 6 * 60 * 60
 ADDON_VERSION = ".".join(str(part) for part in bl_info["version"])
 LOG_PREFIX = "[RenderSphere]"
 
@@ -125,6 +123,7 @@ class RuntimeState:
     def __init__(self):
         self.job_id = None
         self.phase = 'idle'
+        self.flow_state = 'SETUP'
         self.status = 'Ready to set up a render.'
         self.error = ''
         self.job_start_time = 0.0
@@ -144,6 +143,7 @@ class RuntimeState:
     def reset_job(self, status='Ready to set up a render.', phase='idle'):
         self.job_id = None
         self.phase = phase
+        self.flow_state = 'SETUP'
         self.status = status
         self.error = ''
         self.job_start_time = 0.0
@@ -249,10 +249,9 @@ def auth_headers(context=None, content_type=None):
     return headers
 
 
-def set_flow_state(scene, flow_state):
-    if scene and hasattr(scene, 'rendersphere_flow_state'):
-        allowed = {item[0] for item in FLOW_ITEMS}
-        scene.rendersphere_flow_state = flow_state if flow_state in allowed else 'SETUP'
+def set_flow_state(_scene, flow_state):
+    allowed = {item[0] for item in FLOW_ITEMS}
+    STATE.flow_state = flow_state if flow_state in allowed else 'SETUP'
     force_ui_redraw()
 
 
@@ -410,7 +409,7 @@ def http_put_file(upload_url, temp_path, file_size, content_hash=None):
     if parsed_url.scheme == 'http':
         connection = http.client.HTTPConnection(parsed_url.netloc)
     else:
-        connection = http.client.HTTPSConnection(parsed_url.netloc, context=ssl._create_unverified_context())
+        connection = http.client.HTTPSConnection(parsed_url.netloc)
 
     request_path = parsed_url.path
     if parsed_url.query:
@@ -1021,16 +1020,25 @@ def load_upload_cache(cache_path):
     return [entry for entry in cache['entries'] if isinstance(entry, dict)]
 
 
-def find_cached_upload(cache_path, server_url, credential_fingerprint, content_hash, file_size):
+def find_latest_cached_upload(cache_path, server_url, credential_fingerprint):
+    now = time.time()
+    cutoff = now - MANUAL_UPLOAD_CACHE_TTL_SECONDS
     for entry in load_upload_cache(cache_path):
+        uploaded_at = entry.get('uploadedAt')
         if (
             entry.get('serverUrl') == server_url.rstrip('/')
             and entry.get('credentialFingerprint') == credential_fingerprint
-            and entry.get('contentHash') == content_hash
-            and entry.get('fileSizeBytes') == file_size
             and isinstance(entry.get('fileKey'), str)
+            and entry['fileKey']
+            and isinstance(entry.get('contentHash'), str)
+            and re.fullmatch(r'[a-f0-9]{64}', entry['contentHash'])
+            and type(entry.get('fileSizeBytes')) is int
+            and entry['fileSizeBytes'] > 0
+            and type(uploaded_at) in (int, float)
+            and uploaded_at >= cutoff
+            and uploaded_at <= now
         ):
-            return entry['fileKey']
+            return entry
     return None
 
 
@@ -1052,6 +1060,7 @@ def save_cached_upload(cache_path, server_url, credential_fingerprint, content_h
         'contentHash': content_hash,
         'fileSizeBytes': file_size,
         'fileKey': file_key,
+        'uploadedAt': time.time(),
     })
 
     temporary_path = f'{cache_path}.tmp'
@@ -1069,33 +1078,34 @@ def save_cached_upload(cache_path, server_url, credential_fingerprint, content_h
             log_verbose('Could not remove the temporary upload cache file', error=cleanup_error)
 
 
-def _run_upload_bg(server_url, api_key, temp_path, file_size, trigger_payload, cache_path):
+def _run_upload_bg(server_url, api_key, temp_path, file_size, trigger_payload, cache_path, manual_upload=None):
     """Run upload + trigger in a background thread so Blender stays responsive."""
     global _bg_upload
     auth = lambda ct=None: _make_auth_headers(api_key, ct)
-    stage = 'Checking the packed scene'
+    stage = 'Preparing scene upload'
     try:
-        _bg_upload['status'] = 'Checking the packed file for an unchanged upload...'
-        content_hash = sha256_file(temp_path)
+        if manual_upload:
+            content_hash = manual_upload['contentHash']
+            file_size = manual_upload['fileSizeBytes']
+            _bg_upload['status'] = 'Verifying your manually selected previous upload...'
+        else:
+            _bg_upload['status'] = 'Preparing packed scene for upload...'
+            content_hash = sha256_file(temp_path)
+            log_verbose('Packed render payload hashed', None, file_size_bytes=file_size, content_hash_prefix=content_hash[:12])
         credential_fingerprint = hashlib.sha256(api_key.encode('utf-8')).hexdigest()
-        cached_file_key = find_cached_upload(
-            cache_path,
-            server_url,
-            credential_fingerprint,
-            content_hash,
-            file_size,
-        )
 
         stage = 'Requesting upload link'
-        _bg_upload['status'] = 'Checking for a previously uploaded scene...'
+        if not manual_upload:
+            _bg_upload['status'] = 'Preparing cloud upload...'
         api_endpoint = f"{server_url}/api/get-upload-url"
         request_payload = {
             'fileName': 'rendersphere_payload.blend',
             'fileSizeBytes': file_size,
             'contentHash': content_hash,
         }
-        if cached_file_key:
-            request_payload['reuseFileKey'] = cached_file_key
+        if manual_upload:
+            request_payload['reuseFileKey'] = manual_upload['fileKey']
+            request_payload['manualReuse'] = True
         upload_payload = json.dumps(request_payload).encode('utf-8')
 
         req = urllib.request.Request(api_endpoint, data=upload_payload, headers=auth('application/json'))
@@ -1107,28 +1117,35 @@ def _run_upload_bg(server_url, api_key, temp_path, file_size, trigger_payload, c
         if not _bg_upload['file_key']:
             raise RuntimeError('Upload response was missing a file key.')
 
+        if manual_upload and not upload_reused:
+            raise RuntimeError('The selected previous upload could not be reused.')
+        if not manual_upload and upload_reused:
+            raise RuntimeError('The server unexpectedly reused a previous upload for a normal submission.')
+
         if upload_reused:
-            _bg_upload['status'] = 'Reusing the unchanged scene already in cloud storage...'
+            _bg_upload['status'] = f"Manually reusing the previous upload ({content_hash[:12]}, {file_size} bytes)..."
             _bg_upload['progress_pct'] = 100
         else:
             if not _bg_upload['upload_url']:
                 raise RuntimeError('Upload URL response was missing uploadUrl.')
+            upload_summary = f"{content_hash[:12]}, {file_size} bytes"
+            _bg_upload['status'] = f"Uploading scene ({upload_summary})..."
             stage = 'Uploading scene to Cloudflare R2'
-            _bg_upload['status'] = 'Uploading to cloud storage...'
             upload_res = http_put_file(_bg_upload['upload_url'], temp_path, file_size, content_hash)
             upload_status = upload_res.status
             upload_res.read()
             if upload_status not in (200, 201):
                 raise RuntimeError(f"Upload failed with status {upload_status}.")
 
-        save_cached_upload(
-            cache_path,
-            server_url,
-            credential_fingerprint,
-            content_hash,
-            file_size,
-            _bg_upload['file_key'],
-        )
+        if not manual_upload:
+            save_cached_upload(
+                cache_path,
+                server_url,
+                credential_fingerprint,
+                content_hash,
+                file_size,
+                _bg_upload['file_key'],
+            )
 
         stage = 'Submitting render request'
         _bg_upload['status'] = 'Triggering render...'
@@ -1200,6 +1217,11 @@ class RENDER_OT_cloud_upload(bpy.types.Operator):
 
     ignore_missing: bpy.props.BoolProperty(default=False, options={'HIDDEN'})
     missing_summary: bpy.props.StringProperty(default='', options={'HIDDEN'})
+    reuse_last_upload: bpy.props.BoolProperty(
+        name='Reuse previous upload',
+        description='Render from the most recent cloud upload for this account instead of uploading the current scene',
+        default=False,
+    )
     spend_alert: bpy.props.StringProperty(
         name='Spend Alert',
         description='Email me if the final cost exceeds this amount (optional)',
@@ -1218,7 +1240,7 @@ class RENDER_OT_cloud_upload(bpy.types.Operator):
         scene = context.scene
         summary = describe_render_job(scene)
 
-        if self.missing_summary:
+        if self.missing_summary and not self.reuse_last_upload:
             layout.label(text='Warning: Missing External Files', icon='ERROR')
             layout.label(text=self.missing_summary)
             layout.label(text='The final render might have missing textures.')
@@ -1240,10 +1262,15 @@ class RENDER_OT_cloud_upload(bpy.types.Operator):
         layout.label(text=f"Estimated cost: ${est_cost:.4f} (~{est_secs} GPU sec)", icon='INFO')
         layout.separator()
         layout.prop(self, 'spend_alert', text='Spend alert ($)')
-        layout.label(text='Unchanged packed files can reuse a previous upload.')
+        layout.prop(self, 'reuse_last_upload', text='Reuse previous upload')
+        if self.reuse_last_upload:
+            layout.label(text='Uses the prior cloud file, not the current scene.', icon='ERROR')
+            layout.label(text='Available for 6 hours after upload.')
         layout.label(text='Render credits are used once the job starts.')
 
     def execute(self, context):
+        global _bg_upload, _bg_upload_lock
+
         scene = context.scene
         server_url = get_server_url(context)
         log_verbose('Preparing render submission', context, server=server_url)
@@ -1258,7 +1285,7 @@ class RENDER_OT_cloud_upload(bpy.types.Operator):
             set_status('Failed: account is not connected.', phase='failed', flow_state='FAILED', context=context)
             return {'CANCELLED'}
 
-        missing_files = get_missing_external_files()
+        missing_files = [] if self.reuse_last_upload else get_missing_external_files()
         if missing_files and not self.ignore_missing:
             STATE.error = 'Missing external files must be acknowledged before rendering.'
             log_verbose('Render submission blocked: missing external files', context, missing_count=len(missing_files))
@@ -1290,26 +1317,41 @@ class RENDER_OT_cloud_upload(bpy.types.Operator):
         STATE.last_output_kind = ''
         STATE.is_animation = scene.runpod_is_animation
 
-        set_status('Packaging: packing external files and saving payload...', phase='packaging', flow_state='SUBMITTING', context=context)
-        temp_path = os.path.join(bpy.app.tempdir, 'rendersphere_payload.blend')
-
+        temp_path = None
+        manual_upload = None
+        file_size = 0
+        cache_path = get_upload_cache_path()
         try:
-            try:
-                log_verbose('Packing external files', context)
-                bpy.ops.file.pack_all()
-            except RuntimeError as exc:
-                log_verbose('Skipped packing some files', context, error=exc)
+            api_key = get_api_key(context)
+            credential_fingerprint = hashlib.sha256(api_key.encode('utf-8')).hexdigest()
+            if self.reuse_last_upload:
+                manual_upload = find_latest_cached_upload(cache_path, server_url, credential_fingerprint)
+                if not manual_upload:
+                    STATE.error = 'No previous upload is available for this account within the last 6 hours.'
+                    set_status('Failed: no recent upload is available to reuse.', phase='failed', flow_state='FAILED', context=context)
+                    self.report({'ERROR'}, STATE.error)
+                    return {'CANCELLED'}
+                file_size = manual_upload['fileSizeBytes']
+                set_status('Preparing manual reuse of the previous cloud upload...', phase='uploading', flow_state='SUBMITTING', context=context)
+            else:
+                set_status('Packaging: packing external files and saving payload...', phase='packaging', flow_state='SUBMITTING', context=context)
+                temp_path = os.path.join(bpy.app.tempdir, 'rendersphere_payload.blend')
+                try:
+                    log_verbose('Packing external files', context)
+                    bpy.ops.file.pack_all()
+                except RuntimeError as exc:
+                    log_verbose('Skipped packing some files', context, error=exc)
+                log_verbose('Saving temporary payload', context, path=temp_path)
+                bpy.ops.wm.save_as_mainfile(filepath=temp_path, copy=True)
 
-            log_verbose('Saving temporary payload', context, path=temp_path)
-            bpy.ops.wm.save_as_mainfile(filepath=temp_path, copy=True)
-            file_size = os.path.getsize(temp_path)
-            max_upload_bytes = get_service_max_upload_bytes(context)
-            log_verbose('Temporary payload ready', context, file_size=file_size, max_upload_bytes=max_upload_bytes)
+                file_size = os.path.getsize(temp_path)
+                max_upload_bytes = get_service_max_upload_bytes(context)
+                log_verbose('Temporary payload ready', context, file_size=file_size, max_upload_bytes=max_upload_bytes)
 
-            if file_size > max_upload_bytes:
-                STATE.error = f"Packed file is larger than {max_upload_bytes // (1024 * 1024)} MB."
-                set_status('Failed: packed file is too large.', phase='failed', flow_state='FAILED', context=context)
-                return {'CANCELLED'}
+                if file_size > max_upload_bytes:
+                    STATE.error = f"Packed file is larger than {max_upload_bytes // (1024 * 1024)} MB."
+                    set_status('Failed: packed file is too large.', phase='failed', flow_state='FAILED', context=context)
+                    return {'CANCELLED'}
 
             project_id = get_selected_project_id(scene)
 
@@ -1358,7 +1400,6 @@ class RENDER_OT_cloud_upload(bpy.types.Operator):
                 })
 
             # Start background upload + trigger so Blender stays responsive
-            global _bg_upload, _bg_upload_lock
             if _bg_upload_lock:
                 STATE.error = 'An upload is already in progress.'
                 set_status('Failed: upload already in progress.', phase='failed', flow_state='FAILED', context=context)
@@ -1370,7 +1411,10 @@ class RENDER_OT_cloud_upload(bpy.types.Operator):
             _bg_upload['success'] = False
             _bg_upload['phase'] = 'uploading'
             _bg_upload['progress_pct'] = 0
-            _bg_upload['status'] = 'Checking the packed file for an unchanged upload...'
+            _bg_upload['status'] = (
+                'Verifying your manually selected previous upload...'
+                if manual_upload else 'Preparing scene upload...'
+            )
             _bg_upload['temp_path'] = temp_path
             _bg_upload['file_size'] = file_size
             _bg_upload['file_key'] = None
@@ -1381,13 +1425,26 @@ class RENDER_OT_cloud_upload(bpy.types.Operator):
             import threading
             thread = threading.Thread(
                 target=_run_upload_bg,
-                args=(server_url, get_api_key(context), temp_path, file_size, trigger_payload, get_upload_cache_path()),
+                args=(
+                    server_url,
+                    get_api_key(context),
+                    temp_path,
+                    file_size,
+                    trigger_payload,
+                    cache_path,
+                    manual_upload,
+                ),
                 daemon=True
             )
             thread.start()
             bpy.app.timers.register(_poll_upload, first_interval=0.5)
 
-            set_status('Uploading to cloud storage...', phase='uploading', flow_state='SUBMITTING', context=context)
+            set_status(
+                'Reusing previous upload...' if manual_upload else 'Uploading scene...',
+                phase='uploading',
+                flow_state='SUBMITTING',
+                context=context,
+            )
 
             # Don't block — the background thread + timer handle the rest
             return {'FINISHED'}
@@ -1436,7 +1493,7 @@ class RENDER_OT_cancel_job(bpy.types.Operator):
 
 def draw_flow_banner(layout, context):
     scene = context.scene
-    flow = getattr(scene, 'rendersphere_flow_state', 'SETUP')
+    flow = STATE.flow_state
     pct = calculate_progress_percent(scene)
     icon = 'ERROR' if flow == 'FAILED' else ('CHECKMARK' if flow == 'COMPLETE' else ('TIME' if flow in {'SUBMITTING', 'RENDERING'} else 'RIGHTARROW'))
 
@@ -1649,7 +1706,7 @@ def draw_review_section(layout, context):
 
 
 def draw_progress_section(layout, context):
-    if getattr(context.scene, 'rendersphere_flow_state', 'SETUP') not in {'SUBMITTING', 'RENDERING', 'COMPLETE', 'FAILED'}:
+    if STATE.flow_state not in {'SUBMITTING', 'RENDERING', 'COMPLETE', 'FAILED'}:
         return
 
     box = layout.box()
@@ -1693,7 +1750,7 @@ class RENDER_PT_main_panel(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         scene = context.scene
-        flow = getattr(scene, 'rendersphere_flow_state', 'SETUP')
+        flow = STATE.flow_state
 
         draw_flow_banner(layout, context)
         layout.separator()
@@ -1956,14 +2013,6 @@ def register():
         description='Optional dashboard project. Refresh projects after connecting.',
         items=project_items,
     )
-    bpy.types.Scene.rendersphere_flow_state = bpy.props.EnumProperty(
-        name='RenderSphere Flow State',
-        description='Current RenderSphere render workflow state',
-        items=FLOW_ITEMS,
-        default='SETUP',
-    )
-
-
 def unregister():
     for prop_name in [
         'runpod_engine',
@@ -2001,7 +2050,6 @@ def unregister():
         'runpod_scene',
         'runpod_camera',
         'runpod_project',
-        'rendersphere_flow_state',
     ]:
         if hasattr(bpy.types.Scene, prop_name):
             delattr(bpy.types.Scene, prop_name)

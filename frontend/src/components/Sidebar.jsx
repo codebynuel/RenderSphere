@@ -38,10 +38,6 @@ export default function Sidebar({
           );
         })}
       </nav>
-
-      <p className="sidebar-note">
-        Navigate workspace tools without status cards, balance cards, or project-scoped side filters.
-      </p>
     </aside>
   );
 }

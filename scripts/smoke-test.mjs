@@ -115,9 +115,126 @@ const { publicErrorPayload } = await import('../helpers/errors.js');
 const { logger, redactSecrets } = await import('../helpers/logger.js');
 const { prisma } = await import('../src/db.js');
 const { CREDIT_TRANSACTION_TYPES, applyCreditTransaction, chargeRenderCredits, grantCredits } = await import('../src/services/creditService.js');
-const { capturePayPalTopUpOrder } = await import('../src/services/paypalService.js');
+const {
+  capturePayPalTopUpOrder,
+  expireStalePayPalTopUpOrders,
+  formatPayPalAmount,
+} = await import('../src/services/paypalService.js');
 const { persistModalStatus } = await import('../src/services/jobService.js');
-const { ModalProviderError, fetchModalJobStatus } = await import('../src/services/modalService.js');
+const { ModalProviderError, fetchModalJobStatus, getModalReportedExecutionSeconds } = await import('../src/services/modalService.js');
+
+if (
+  getModalReportedExecutionSeconds({ status: 'CANCELLED' }) !== null
+  || getModalReportedExecutionSeconds({ executionTimeMs: 5000 }) !== 5
+  || getModalReportedExecutionSeconds({ output: { duration_seconds: 5 } }) !== 5
+) {
+  throw new Error('Modal execution time reporting did not distinguish measured runtime from missing runtime.');
+}
+
+async function verifyPayPalOrderLifecycle(userId, cookieHeaders) {
+  const createPendingOrder = (suffix) => prisma.prepaidTopUpOrder.create({
+    data: {
+      userId,
+      provider: 'PAYPAL',
+      providerOrderId: `smoke-${suffix}-${crypto.randomUUID()}`,
+      packageId: 'smoke-10',
+      topUpType: 'PACKAGE',
+      amountUsd: '10.000000',
+      currency: 'USD',
+      status: 'CREATED',
+      providerStatus: 'CREATED',
+      approvalUrl: 'https://example.invalid/paypal/approve',
+    },
+  });
+
+  const cancelledOrder = await createPendingOrder('cancel');
+  const cancellation = await rawRequest(`/api/billing/paypal/orders/${encodeURIComponent(cancelledOrder.providerOrderId)}/cancel`, {
+    method: 'POST',
+    headers: cookieHeaders,
+    body: '{}',
+  });
+  if (
+    !cancellation.response.ok
+    || cancellation.data.order?.status !== 'FAILED'
+    || cancellation.data.order?.providerStatus !== 'CANCELLED'
+    || cancellation.data.order?.creditTransactionId
+  ) {
+    throw new Error('Cancelled PayPal checkout was not marked failed without crediting the account.');
+  }
+
+  const staleOrder = await createPendingOrder('expired');
+  const now = new Date();
+  await prisma.prepaidTopUpOrder.update({
+    where: { id: staleOrder.id },
+    data: { createdAt: new Date(now.getTime() - (4 * 60 * 60 * 1000) - 1000) },
+  });
+  const expiredCount = await expireStalePayPalTopUpOrders({ now });
+  const expiredOrder = await prisma.prepaidTopUpOrder.findUnique({ where: { id: staleOrder.id } });
+  if (expiredCount < 1 || expiredOrder?.status !== 'FAILED' || expiredOrder?.providerStatus !== 'EXPIRED') {
+    throw new Error('PayPal checkout older than four hours was not marked failed.');
+  }
+
+  const unapprovedOrder = await createPendingOrder('unapproved');
+  const terminalOrder = await createPendingOrder('terminal');
+  const originalFetch = globalThis.fetch;
+  let captureIssue = 'ORDER_NOT_APPROVED';
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith('/v1/oauth2/token')) {
+      return { ok: true, status: 200, json: async () => ({ access_token: 'smoke-paypal-access-token' }) };
+    }
+    return {
+      ok: false,
+      status: captureIssue === 'ORDER_NOT_FOUND' ? 404 : 422,
+      json: async () => ({ details: [{ issue: captureIssue }] }),
+    };
+  };
+  try {
+    for (const [order, issue] of [
+      [unapprovedOrder, 'ORDER_NOT_APPROVED'],
+      [terminalOrder, 'ORDER_NOT_FOUND'],
+    ]) {
+      captureIssue = issue;
+      let captureError = null;
+      try {
+        await capturePayPalTopUpOrder({
+          userId,
+          providerOrderId: order.providerOrderId,
+          requestId: `smoke-${issue.toLowerCase()}`,
+        });
+      } catch (error) {
+        captureError = error;
+      }
+      if (!captureError) throw new Error(`Expected PayPal capture error ${issue}.`);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  const [unapprovedOrderAfterCapture, terminalOrderAfterCapture] = await Promise.all([
+    prisma.prepaidTopUpOrder.findUnique({ where: { id: unapprovedOrder.id } }),
+    prisma.prepaidTopUpOrder.findUnique({ where: { id: terminalOrder.id } }),
+  ]);
+  if (
+    unapprovedOrderAfterCapture?.status !== 'CREATED'
+    || unapprovedOrderAfterCapture?.metadata?.lastCaptureAttempt?.issue !== 'ORDER_NOT_APPROVED'
+    || terminalOrderAfterCapture?.status !== 'FAILED'
+  ) {
+    throw new Error('PayPal capture errors did not preserve retryable orders and fail terminal orders correctly.');
+  }
+}
+
+if (formatPayPalAmount(10, 'USD') !== '10.00' || formatPayPalAmount(12.34, 'USD') !== '12.34' || formatPayPalAmount(150, 'JPY') !== '150') {
+  throw new Error('PayPal amount formatting did not match currency precision.');
+}
+let invalidPayPalPrecisionRejected = false;
+try {
+  formatPayPalAmount(12.345, 'USD');
+} catch (error) {
+  invalidPayPalPrecisionRejected = error.status === 400;
+}
+if (!invalidPayPalPrecisionRejected) {
+  throw new Error('PayPal amount formatting did not reject unsupported currency precision.');
+}
 
 async function verifyModalRetryHelper() {
   const originalFetch = globalThis.fetch;
@@ -370,6 +487,7 @@ try {
   }
 
   const cookieHeaders = { Cookie: sessionCookie };
+  await verifyPayPalOrderLifecycle(registered.user.id, cookieHeaders);
   const me = await request('/api/auth/me', { headers: cookieHeaders });
   if (me.user.email !== email) throw new Error('/api/auth/me returned the wrong user.');
 
@@ -676,15 +794,25 @@ try {
     body: JSON.stringify({ jobId: cancelRender.jobId }),
   });
   if (!cancelled.response.ok || cancelled.data.job?.billingState !== 'RELEASED') {
-    throw new Error('Cancelled render did not release the reservation hold.');
+    throw new Error('Cancelled render without provider runtime did not release its reservation.');
   }
 
+  const cancelledJob = await prisma.job.findUnique({ where: { jobId: cancelRender.jobId } });
   const cancelRelease = await prisma.creditTransaction.findFirst({
     where: { userId: registered.user.id, type: CREDIT_TRANSACTION_TYPES.RESERVATION_RELEASE, jobId: cancelRender.jobId },
   });
+  const cancelCharge = await prisma.creditTransaction.findFirst({
+    where: { userId: registered.user.id, type: CREDIT_TRANSACTION_TYPES.RENDER_CHARGE, jobId: cancelRender.jobId },
+  });
   const userAfterCancel = await prisma.user.findUnique({ where: { id: registered.user.id } });
-  if (!cancelRelease || Number(cancelRelease.amountUsd) !== 2 || Number(userAfterCancel.starterBalanceUsd) !== 12.75) {
-    throw new Error('Cancellation did not restore the reserved credits.');
+  if (
+    cancelledJob?.billedAt !== null
+    || Number(cancelledJob?.priceUsd) !== 0
+    || Number(cancelRelease?.amountUsd) !== 2
+    || cancelCharge
+    || Number(userAfterCancel.starterBalanceUsd) !== 12.75
+  ) {
+    throw new Error('Cancellation without provider runtime was charged or failed to release its reservation.');
   }
 
   const pagedJobs = await request('/api/jobs?page=1&pageSize=2&status=all', { headers: cookieHeaders });
@@ -868,13 +996,62 @@ try {
     idempotencyKey: `render-reservation:${failedJobId}`,
     metadata: { source: 'smoke_failed_job' },
   });
-  const releasedFailedJob = await persistModalStatus(registered.user.id, failedJobId, { status: 'FAILED', error: 'Smoke render failure' });
+  const releasedFailedJob = await persistModalStatus(registered.user.id, failedJobId, {
+    status: 'FAILED',
+    error: 'Smoke render failure',
+  });
+  const unmeasuredFailureCharge = await prisma.creditTransaction.findFirst({
+    where: { userId: registered.user.id, type: CREDIT_TRANSACTION_TYPES.RENDER_CHARGE, jobId: failedJobId },
+  });
+  const unmeasuredFailureRelease = await prisma.creditTransaction.findFirst({
+    where: { userId: registered.user.id, type: CREDIT_TRANSACTION_TYPES.RESERVATION_RELEASE, jobId: failedJobId },
+  });
+  const userAfterUnmeasuredFailure = await prisma.user.findUnique({ where: { id: registered.user.id } });
+  if (
+    releasedFailedJob?.billingState !== 'RELEASED'
+    || releasedFailedJob.billedAt
+    || Number(releasedFailedJob.billableSeconds) !== 0
+    || Number(releasedFailedJob.priceUsd) !== 0
+    || unmeasuredFailureCharge
+    || Number(unmeasuredFailureRelease?.amountUsd) !== 1
+    || Number(userAfterUnmeasuredFailure.starterBalanceUsd) !== balanceBeforeFailedJob
+  ) {
+    throw new Error('Failed render without provider runtime was charged or failed to release its reservation.');
+  }
+
+  const measuredFailedJob = await persistModalStatus(registered.user.id, failedJobId, {
+    status: 'FAILED',
+    error: 'Smoke render failure',
+    executionTime: 5000,
+  });
   const failedRelease = await prisma.creditTransaction.findFirst({
     where: { userId: registered.user.id, type: CREDIT_TRANSACTION_TYPES.RESERVATION_RELEASE, jobId: failedJobId },
   });
+  const failedCharge = await prisma.creditTransaction.findFirst({
+    where: { userId: registered.user.id, type: CREDIT_TRANSACTION_TYPES.RENDER_CHARGE, jobId: failedJobId },
+  });
   const userAfterFailure = await prisma.user.findUnique({ where: { id: registered.user.id } });
-  if (releasedFailedJob?.billingState !== 'RELEASED' || !failedRelease || Number(userAfterFailure.starterBalanceUsd) !== balanceBeforeFailedJob) {
-    throw new Error('Failed render did not release/refund its reservation hold.');
+  if (
+    measuredFailedJob?.billingState !== 'SETTLED'
+    || !measuredFailedJob.billedAt
+    || Number(measuredFailedJob.priceUsd) !== 0.05
+    || Number(failedRelease?.amountUsd) !== 1
+    || Number(failedCharge?.amountUsd) !== -0.05
+    || Number(userAfterFailure.starterBalanceUsd) !== balanceBeforeFailedJob - 0.05
+  ) {
+    throw new Error('Failed render did not charge execution time and release the unused reservation.');
+  }
+
+  await persistModalStatus(registered.user.id, failedJobId, {
+    status: 'FAILED',
+    error: 'Smoke render failure',
+  });
+  const failedChargeCount = await prisma.creditTransaction.count({
+    where: { userId: registered.user.id, type: CREDIT_TRANSACTION_TYPES.RENDER_CHARGE, jobId: failedJobId },
+  });
+  const userAfterDuplicateFailure = await prisma.user.findUnique({ where: { id: registered.user.id } });
+  if (failedChargeCount !== 1 || Number(userAfterDuplicateFailure.starterBalanceUsd) !== balanceBeforeFailedJob - 0.05) {
+    throw new Error('Failed render billing was not idempotent or produced an unexpected balance.');
   }
 
   const metrics = await rawRequest('/api/admin/metrics', {

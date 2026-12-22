@@ -367,7 +367,7 @@ RenderSphere supports PayPal Orders API prepaid top-ups for configured credit pa
 1. Create or select a PayPal REST app in the PayPal developer dashboard.
 2. Use `RENDERSPHERE_PAYPAL_ENVIRONMENT=sandbox` with sandbox app credentials for test deployments.
 3. Switch to `RENDERSPHERE_PAYPAL_ENVIRONMENT=live` only after PayPal account/app approval and operational sign-off.
-4. Set the app return URL to `${RENDERSPHERE_PUBLIC_URL}/dashboard?view=billing&paypal=return` and cancel URL to `${RENDERSPHERE_PUBLIC_URL}/dashboard?view=billing&paypal=cancel`.
+4. Set the app return URL to `${RENDERSPHERE_PUBLIC_URL}/app?view=billing&paypal=return` and cancel URL to `${RENDERSPHERE_PUBLIC_URL}/app?view=billing&paypal=cancel`.
 5. Store credentials in the deployment secrets manager, not in source control:
    - `RENDERSPHERE_PAYPAL_CLIENT_ID`
    - `RENDERSPHERE_PAYPAL_CLIENT_SECRET`
@@ -410,6 +410,8 @@ The Billing page reads these values from `GET /api/billing/prepaid-packages` and
 Authenticated users use `POST /api/billing/paypal/orders` with either a package ID or a custom amount payload, not both. The gateway creates a PayPal order and persists a `PrepaidTopUpOrder` row with status, amount, currency, top-up type, nullable package ID, approval URL, and provider order ID. The Billing page redirects the user to PayPal approval.
 
 After PayPal returns to the Billing page, the frontend calls `POST /api/billing/paypal/orders/:providerOrderId/capture`. The gateway captures the provider order, verifies that the captured currency and amount match the stored top-up amount, then credits the user by calling the ledger helper with transaction type `PREPAID_TOP_UP` and an idempotency key derived from the PayPal order/capture IDs. A successful capture links the `PrepaidTopUpOrder` to the resulting `CreditTransaction`.
+
+When a buyer cancels checkout, the frontend calls `POST /api/billing/paypal/orders/:providerOrderId/cancel` and marks the uncaptured order failed without issuing credits. Uncaptured PayPal orders still in `CREATED` are marked failed four hours after creation; the gateway runs this expiry sweep at startup and once per minute.
 
 `GET /api/billing/recharges` returns paginated recharge records for the authenticated user. Use this endpoint, not PayPal payloads exposed to the browser, for customer-visible recharge history.
 
@@ -468,7 +470,7 @@ Reservation behavior:
 - After Modal accepts dispatch, the gateway stores provider dispatch metadata and clients continue using the local `jobId`.
 - Pre-acceptance dispatch failures release the pending hold.
 - Completed jobs release the hold and apply idempotent final `RENDER_CHARGE` capped by `maxBudgetUsd`.
-- Failed or cancelled jobs release unreleased holds and mark billing as released.
+- Failed or cancelled jobs charge only provider-reported execution time, then release the unused hold. If the provider does not report runtime, the reservation is released without a charge; wall-clock time is not used as a fallback.
 
 ## Modal Dispatch Idempotency and Reconciliation
 
